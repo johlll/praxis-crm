@@ -16,9 +16,12 @@ import type { ContextMessage, ExtractionContext } from "@/server/status-extracto
  *     (pedido, hipótese, negação e citação não sustentam proposta);
  *   - autor e tipo de conteúdo do contexto (calculados pelo banco): "enviei" em texto não vira arquivo recebido;
  *   - caso só o do contexto (inequívoco e ganho); etapa só pendente e posterior à atual;
+ *   - texto cortado (`text_truncated`) nunca é evidência, mesmo que o modelo o classifique como fato: a parte
+ *     omitida pode negar, ressalvar ou corrigir o que aparece;
  *   - escritório, conversa, caso, VERSÃO esperada e chave de idempotência vêm do contexto e do conteúdo — nunca do
- *     modelo. A chave é derivada do pedido: a mesma proposta sobre o mesmo estado gera a mesma chave (repetição
- *     devolve a mesma decisão no aplicador).
+ *     modelo. A chave é derivada exatamente dos campos do fingerprint do aplicador (ver `idempotencyKeyFor`): a
+ *     mesma proposta sobre o mesmo estado gera a mesma chave (repetição devolve a mesma decisão no aplicador), e
+ *     pedidos que o aplicador distingue (outro caso, outra versão do extrator) nunca compartilham chave.
  */
 
 export const EXTRACTOR_STATEMENTS = ["fact", "request", "hypothesis", "negation", "quotation"] as const;
@@ -70,6 +73,7 @@ export type ProposalRejection =
   | "evidence_not_in_context"
   | "evidence_repeated"
   | "evidence_not_eligible"
+  | "evidence_truncated"
   | "non_fact_evidence"
   | "evidence_kind_insufficient"
   | "step_not_pending_after_current"
@@ -95,9 +99,47 @@ function kindOf(m: ContextMessage): "client" | "client_file" | "office" | "other
 
 /** UUID determinístico (formato v5) a partir do conteúdo do pedido. */
 export function deterministicKey(parts: readonly string[]): string {
-  const h = createHash("sha256").update(["praxis.extrator.v1", ...parts].join("|")).digest("hex");
+  const h = createHash("sha256").update(["praxis.extrator.v2", ...parts].join("|")).digest("hex");
   const variant = ((parseInt(h.charAt(16), 16) & 0x3) | 0x8).toString(16);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/**
+ * Os campos que distinguem um pedido no aplicador, NA ORDEM do fingerprint do banco (`request_fingerprint` em
+ * `apply_status_track_automation`: escritório, conversa, mudança, trilha, caso, status, etapa, versão esperada,
+ * referência do extrator e evidências ordenadas). Ausência (caso nas propostas de atendimento, status, etapa,
+ * referência) é "-", como no `coalesce(..., '-')` do aplicador.
+ */
+export const FINGERPRINT_FIELDS = [
+  "workspaceId", "conversationId", "change", "track", "opportunityId", "toStatus", "stepId", "expectedVersion",
+  "extractorRef", "evidenceMessageIds",
+] as const;
+
+export type IdempotencyKeyInput = {
+  workspaceId: string;
+  conversationId: string;
+  change: string;
+  track: string;
+  opportunityId: string | null;
+  toStatus: string | null;
+  stepId: string | null;
+  expectedVersion: number;
+  extractorRef: string | null;
+  evidenceMessageIds: readonly string[];
+};
+
+/**
+ * Chave de idempotência = função só dos campos do fingerprint. Mesmo pedido → mesma chave (o aplicador devolve a
+ * mesma decisão); fingerprints diferentes → chaves diferentes (nunca `idempotency_conflict` entre propostas
+ * legítimas, por exemplo a mesma proposta para dois casos na mesma versão).
+ */
+export function idempotencyKeyFor(p: IdempotencyKeyInput): string {
+  const value = (f: (typeof FINGERPRINT_FIELDS)[number]): string => {
+    const v = p[f];
+    if (Array.isArray(v)) return [...v].sort().join(",");
+    return v === null ? "-" : String(v);
+  };
+  return deterministicKey(FINGERPRINT_FIELDS.map(value));
 }
 
 export type DerivedProposals = {
@@ -134,6 +176,8 @@ export function deriveProposals(context: ExtractionContext, output: ModelOutput,
     if (msgs.some((m) => m === undefined)) return reject("evidence_not_in_context");
     const evidence = msgs as ContextMessage[];
     if (evidence.some((m) => !(isAttendance ? m.eligible_attendance : m.eligible_case))) return reject("evidence_not_eligible");
+    // Texto cortado não sustenta proposta, qualquer que seja a classificação do modelo.
+    if (evidence.some((m) => m.text_truncated)) return reject("evidence_truncated");
     if (p.evidence.some((e) => e.statement !== "fact")) return reject("non_fact_evidence");
 
     if (p.change === "set_status") {
@@ -148,27 +192,24 @@ export function deriveProposals(context: ExtractionContext, output: ModelOutput,
       if (evidence.some((m) => kindOf(m) === "other")) return reject("evidence_kind_insufficient");
     }
 
-    const sortedIds = [...ids].sort();
-    const key = deterministicKey([
-      context.workspace_id, context.conversation_id, p.track, p.change, p.to_status ?? "-", p.step_id ?? "-",
-      String(track.version), sortedIds.join(","),
-    ]);
-    if (seen.has(key)) return reject("duplicate");
-    seen.add(key);
-
-    proposals.push({
+    const request = {
       workspaceId: context.workspace_id,
       conversationId: context.conversation_id,
       change: p.change,
       track: p.track,
+      // Atendimento: escopo da conversa, sem caso (o aplicador exige nulo e grava "-" no fingerprint).
       opportunityId: isAttendance ? null : context.case!.opportunity_id,
       toStatus: p.to_status,
       stepId: p.step_id,
       expectedVersion: track.version,
-      evidenceMessageIds: sortedIds,
-      idempotencyKey: key,
+      evidenceMessageIds: [...ids].sort(),
       extractorRef,
-    });
+    };
+    const key = idempotencyKeyFor(request);
+    if (seen.has(key)) return reject("duplicate");
+    seen.add(key);
+
+    proposals.push({ ...request, idempotencyKey: key });
   });
 
   return { proposals, rejected };

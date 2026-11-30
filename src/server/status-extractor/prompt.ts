@@ -9,7 +9,7 @@ import type { ExtractionContext } from "@/server/status-extractor/context";
  * caso do contexto, tipo de evidência) e, depois, pelo aplicador no banco (horário, autoridade, versão, pausa).
  */
 
-export const EXTRACTOR_PROMPT_VERSION = "extrator-v1";
+export const EXTRACTOR_PROMPT_VERSION = "extrator-v2";
 
 export const EXTRACTOR_SYSTEM_PROMPT = `Você classifica mensagens de WhatsApp de um escritório de advocacia para PROPOR mudanças de status a um sistema que confere tudo de novo. Você não muda nada, não responde ao cliente e não envia mensagens.
 
@@ -32,7 +32,8 @@ REGRAS ABSOLUTAS
    - track "case_progress", change "set_current_step", step_id de uma etapa NÃO concluída posterior à atual: o escritório informou que o serviço passou para essa etapa. Nunca conclua etapa.
    Andamento e roteiro só existem se "case" não for nulo. Use apenas ids que aparecem no contexto.
 6. Cite como evidência só mensagens com "eligible_attendance" (situação do atendimento) ou "eligible_case" (andamento e roteiro) verdadeiro.
-7. Na dúvida, não proponha. Uma lista vazia é uma resposta correta.
+7. "text_truncated": true significa que o texto foi CORTADO e o final não aparece. O trecho omitido pode negar, ressalvar ou corrigir o que você lê ("... na verdade ainda não enviei"). Nunca cite mensagem com "text_truncated": true como evidência, nem classificada como "fact".
+8. Na dúvida, não proponha. Uma lista vazia é uma resposta correta.
 
 FORMATO: responda SOMENTE com um objeto JSON, sem texto antes ou depois:
 {"proposals":[{"track":"attendance"|"case_progress","change":"set_status"|"set_current_step","to_status":string|null,"step_id":string|null,"evidence":[{"message_id":string,"statement":"fact"|"request"|"hypothesis"|"negation"|"quotation"}]}]}
@@ -62,6 +63,7 @@ export function buildExtractionPrompt(context: ExtractionContext): ExtractionPro
       author: m.author,
       content_kind: m.content_kind,
       text: m.text,
+      text_truncated: m.text_truncated,
       eligible_attendance: m.eligible_attendance,
       eligible_case: m.eligible_case,
     })),

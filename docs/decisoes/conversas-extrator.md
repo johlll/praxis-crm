@@ -67,8 +67,11 @@ Só `service_role`, só com o portão aberto, só a conversa pedida **deste escr
 - o caso **só quando inequívoco e ganho** (a mesma regra do aplicador), com estado, versão, pausa e roteiro; senão,
   o motivo (`conversation_link_unresolved`, `no_case`, `ambiguous_case`, `opportunity_not_won`);
 - as últimas mensagens (até 50), em ordem, com autor calculado pelo banco (cliente, escritório, outro), tipo de
-  conteúdo, texto cortado em 1.500 caracteres e se é elegível no tempo para cada trilha (veredito da #358 contra a
-  decisão humana da trilha).
+  conteúdo, texto cortado em 1.500 caracteres, o sinal explícito `text_truncated` e se é elegível no tempo para
+  cada trilha (veredito da #358 contra a decisão humana da trilha). O corte conta caracteres (não bytes): texto
+  completo de exatamente 1.500 caracteres chega inteiro com `text_truncated = false`; acima disso, chega cortado
+  com `text_truncated = true`; sem texto (arquivo), `false`. O esquema do contexto recusa sinal incoerente (corte
+  declarado em texto menor que o limite ou sem texto) e contexto sem o sinal.
 
 **Não entrega** horários, telefones, nomes, remetente, papel, permissão ou chave: o extrator não recebe nada que
 possa repassar como fato de tempo, identidade ou autoridade.
@@ -80,6 +83,8 @@ possa repassar como fato de tempo, identidade ou autoridade.
 - O modelo não recebe ids de escritório nem de caso, nem versões: não tem o que escolher.
 - O modelo classifica cada evidência citada: `fact`, `request`, `hypothesis`, `negation`, `quotation`. Só `fact`
   sustenta proposta.
+- O prompt (`extrator-v2`) recebe `text_truncated` por mensagem e proíbe citar texto cortado como evidência: o
+  trecho omitido pode negar, ressalvar ou corrigir o que aparece.
 
 ### Resposta do modelo → propostas
 
@@ -88,14 +93,23 @@ possa repassar como fato de tempo, identidade ou autoridade.
   inválida, nenhuma proposta (um único bloco ```json é aceito). Horário, remetente, permissão, caso, versão ou
   chave na resposta invalidam a resposta inteira.
 - Conferência contra o **contexto** (não contra o que o modelo diz): só o catálogo do aplicador; evidência só da
-  conversa e elegível para a trilha; toda evidência `fact`; autor e tipo calculados pelo banco ("enviei" em texto
-  não vira arquivo recebido); caso só o do contexto; etapa só pendente e posterior à atual; estado atual e pausa.
+  conversa e elegível para a trilha; **nenhuma evidência com texto cortado** (mesmo que o modelo a classifique como
+  `fact`); toda evidência `fact`; autor e tipo calculados pelo banco ("enviei" em texto não vira arquivo recebido);
+  caso só o do contexto; etapa só pendente e posterior à atual; estado atual e pausa.
 - Escritório, conversa, caso, **versão esperada** e **chave de idempotência** vêm do contexto e do conteúdo. A chave
-  é um UUID determinístico do pedido (conversa, trilha, mudança, alvo, versão, evidências ordenadas): a mesma
-  proposta sobre o mesmo estado gera a mesma chave, e o aplicador devolve a mesma decisão.
+  é um UUID determinístico calculado **exatamente dos campos do fingerprint do aplicador**, na mesma ordem
+  (`FINGERPRINT_FIELDS`: escritório, conversa, mudança, trilha, caso, status, etapa, versão esperada, referência do
+  extrator, evidências ordenadas), com `-` para ausência como o `coalesce(..., '-')` do banco. Consequências:
+  - a mesma proposta sobre o mesmo estado gera a mesma chave, e o aplicador devolve a mesma decisão;
+  - propostas de andamento do caso incluem o caso (`opportunity_id`): a mesma proposta para dois casos na mesma
+    versão (conversa revinculada, casos novos na versão 0) gera chaves diferentes — antes geraria a mesma e o
+    aplicador recusaria a segunda com `idempotency_conflict`;
+  - propostas de atendimento ficam no escopo da conversa, sem caso (`-`), qualquer que seja o caso do contexto;
+  - outra versão do extrator (modelo ou prompt) é outro pedido para o aplicador e recebe outra chave.
+  Um teste lê o fingerprint da migration vigente do aplicador e confere campos, ordem e ausência.
 - Motivos de descarte (códigos): `not_in_catalog`, `no_unambiguous_case`, `evidence_not_in_context`,
-  `evidence_repeated`, `evidence_not_eligible`, `non_fact_evidence`, `evidence_kind_insufficient`,
-  `step_not_pending_after_current`, `status_unchanged`, `track_paused`, `duplicate`.
+  `evidence_repeated`, `evidence_not_eligible`, `evidence_truncated`, `non_fact_evidence`,
+  `evidence_kind_insufficient`, `step_not_pending_after_current`, `status_unchanged`, `track_paused`, `duplicate`.
 
 ### O que o extrator nunca faz
 
@@ -118,15 +132,19 @@ fictícias e reais anonimizadas, e só então discutir ativação.
 
 ## Testes
 
-- pgTAP `65_conversas_extrator_contexto` (34): superfície e portão; outro escritório; ordem, autor, corte,
-  elegibilidade por trilha; nenhum horário, telefone, nome, papel ou permissão; caso indisponível com motivo;
-  roteiro; nada gravado.
+- pgTAP `65_conversas_extrator_contexto` (41): superfície e portão; outro escritório; ordem, autor, corte e sinal
+  de corte (negação depois do corte fora do texto e marcada; exatamente 1.500 caracteres acentuados ou emojis
+  inteiros e não marcados; 1.501 cortados e marcados; arquivo sem texto não marcado); elegibilidade por trilha;
+  nenhum horário, telefone, nome, papel ou permissão; caso indisponível com motivo; roteiro; nada gravado.
 - Concorrência real: cenários 7 e 8 de `aplicador-concurrency-check.sh` (alvo estável, `target_busy`).
 - Unitários `conversas-extrator.test.ts` (respostas simuladas): desligado por padrão; propostas válidas; caso
   ambíguo; evidência fora do contexto, inelegível, repetida; pedido, hipótese, negação e citação; "enviei" ×
   arquivo; estados humanos; etapa concluída ou anterior; conteúdo malicioso (instrução embutida, horário,
   identidade, permissão, caso, versão ou chave na resposta); respostas malformadas; falha do modelo; repetição;
-  isolamento. `conversas-aplicador-alvo.test.ts`: forma da correção do alvo.
+  isolamento; chave por caso (mesma proposta → mesma chave; casos diferentes → chaves diferentes; atendimento sem
+  caso; coerência com o fingerprint do aplicador); texto cortado (negação depois do corte classificada como
+  `fact` pelo modelo simulado e recusada sem chamar o aplicador; controle com o texto completo; sinal no prompt;
+  esquema do contexto no limite). `conversas-aplicador-alvo.test.ts`: forma da correção do alvo.
 
 ### Comprovado por fixtures × pendente de YCloud real e de modelo real
 

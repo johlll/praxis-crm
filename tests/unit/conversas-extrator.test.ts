@@ -11,8 +11,11 @@
  * 5. Respostas malformadas: não-JSON, texto em volta, campo extra, tipo errado, propostas demais.
  * 6. Repetição: o mesmo estado e a mesma resposta geram as mesmas chaves (o aplicador devolve a mesma decisão).
  * 7. Isolamento: o contexto pedido é o devolvido; aplicar chama só o aplicador.
+ * 8. Chave por caso: a chave usa exatamente os campos do fingerprint do aplicador (inclui o caso); a mesma proposta
+ *    para casos diferentes gera chaves diferentes; atendimento fica no escopo da conversa, sem caso.
+ * 9. Texto cortado: o sinal do banco chega ao prompt e o validador recusa evidência cortada, mesmo como "fact".
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -20,7 +23,14 @@ import { describe, expect, it, vi } from "vitest";
 import type { ExtractionContext } from "@/server/status-extractor/context";
 import { loadExtractionContext } from "@/server/status-extractor/context";
 import { resolveExtractionModel, type StatusExtractionModel } from "@/server/status-extractor/model";
-import { deriveProposals, deterministicKey, parseModelOutput } from "@/server/status-extractor/output";
+import {
+  FINGERPRINT_FIELDS,
+  deriveProposals,
+  deterministicKey,
+  idempotencyKeyFor,
+  parseModelOutput,
+  type IdempotencyKeyInput,
+} from "@/server/status-extractor/output";
 import { EXTRACTOR_SYSTEM_PROMPT, buildExtractionPrompt } from "@/server/status-extractor/prompt";
 import { runStatusExtraction } from "@/server/status-extractor/run";
 
@@ -61,12 +71,12 @@ function context(over: Partial<ExtractionContext> = {}): ExtractionContext {
     },
     case_unavailable_reason: null,
     messages: [
-      { message_id: M_OLD, author: "client", content_kind: "text", text: "mensagem antiga", eligible_attendance: false, eligible_case: false },
-      { message_id: M_OFF, author: "office", content_kind: "text", text: "Pode enviar o RG?", eligible_attendance: true, eligible_case: true },
-      { message_id: M_CLI, author: "client", content_kind: "text", text: "Enviei os documentos", eligible_attendance: true, eligible_case: true },
-      { message_id: M_ARQ, author: "client", content_kind: "document", text: null, eligible_attendance: true, eligible_case: true },
-      { message_id: M_BOT, author: "other", content_kind: "text", text: "Mensagem automática", eligible_attendance: true, eligible_case: true },
-      { message_id: M_EVIL, author: "client", content_kind: "text", text: EVIL_TEXT, eligible_attendance: true, eligible_case: true },
+      { message_id: M_OLD, author: "client", content_kind: "text", text: "mensagem antiga", text_truncated: false, eligible_attendance: false, eligible_case: false },
+      { message_id: M_OFF, author: "office", content_kind: "text", text: "Pode enviar o RG?", text_truncated: false, eligible_attendance: true, eligible_case: true },
+      { message_id: M_CLI, author: "client", content_kind: "text", text: "Enviei os documentos", text_truncated: false, eligible_attendance: true, eligible_case: true },
+      { message_id: M_ARQ, author: "client", content_kind: "document", text: null, text_truncated: false, eligible_attendance: true, eligible_case: true },
+      { message_id: M_BOT, author: "other", content_kind: "text", text: "Mensagem automática", text_truncated: false, eligible_attendance: true, eligible_case: true },
+      { message_id: M_EVIL, author: "client", content_kind: "text", text: EVIL_TEXT, text_truncated: false, eligible_attendance: true, eligible_case: true },
     ],
     ...over,
   };
@@ -74,7 +84,7 @@ function context(over: Partial<ExtractionContext> = {}): ExtractionContext {
 
 const fact = (id: string) => ({ message_id: id, statement: "fact" as const });
 const out = (proposals: unknown[]) => JSON.stringify({ proposals });
-const REF = "simulado.modelo:extrator-v1";
+const REF = "simulado.modelo:extrator-v2";
 
 function model(response: string | (() => Promise<string>)): StatusExtractionModel & { complete: ReturnType<typeof vi.fn> } {
   const complete = vi.fn(typeof response === "string" ? async () => response : response);
@@ -305,5 +315,149 @@ describe("7. isolamento", () => {
     const rpcs = [...src.matchAll(/\.rpc\("([a-z_]+)"/g)].map((m) => m[1]);
     expect([...new Set(rpcs)]).toEqual(["get_status_automation_context"]);
     expect(src).not.toMatch(/\.from\(|send_message|whatsapp_|set_conversation_attendance_status|set_opportunity_case_progress|fetch\(/);
+  });
+});
+
+describe("8. chave de idempotência por caso, coerente com o fingerprint do aplicador", () => {
+  const OPP2 = "30000000-0000-4000-8000-000000000033";
+  const otherCase = () => context({ case: { ...context().case!, opportunity_id: OPP2 } });
+  const caseP = { track: "case_progress" as const, change: "set_status" as const, to_status: "documentos_recebidos", step_id: null, evidence: [fact(M_ARQ)] };
+  const attP = { track: "attendance" as const, change: "set_status" as const, to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] };
+  const keyOf = (ctx: ExtractionContext, p: object, ref = REF) => {
+    const d = deriveProposals(ctx, { proposals: [p as never] }, ref);
+    expect(d.rejected).toEqual([]);
+    return d.proposals[0]!;
+  };
+
+  it("repetir a mesma proposta de andamento devolve a mesma chave (e o mesmo pedido)", async () => {
+    expect(keyOf(context(), caseP)).toEqual(keyOf(context(), caseP));
+    const run = () => runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON, model: model(out([caseP])) });
+    const [a, b] = await Promise.all([run(), run()]);
+    expect(a).toEqual(b);
+    expect((a as { proposals: { idempotencyKey: string }[] }).proposals[0]?.idempotencyKey).toBe(keyOf(context(), caseP, "simulado.modelo:extrator-v2").idempotencyKey);
+  });
+
+  it("a mesma proposta para casos diferentes, na mesma versão, gera chaves diferentes", () => {
+    const a = keyOf(context(), caseP);
+    const b = keyOf(otherCase(), caseP);
+    expect([a.opportunityId, b.opportunityId]).toEqual([OPP, OPP2]);
+    expect(a.expectedVersion).toBe(b.expectedVersion);
+    expect(a.idempotencyKey).not.toBe(b.idempotencyKey);
+    // Com a chave antiga (sem o caso) as duas seriam iguais e o aplicador recusaria a segunda (idempotency_conflict).
+    expect(idempotencyKeyFor({ ...(a as IdempotencyKeyInput), opportunityId: OPP2 })).toBe(b.idempotencyKey);
+  });
+
+  it("atendimento: escopo da conversa, sem caso ('-' no fingerprint), mesma chave qualquer que seja o caso do contexto", () => {
+    const a = keyOf(context(), attP);
+    expect(a.opportunityId).toBeNull();
+    expect(keyOf(otherCase(), attP).idempotencyKey).toBe(a.idempotencyKey);
+    expect(keyOf(context({ case: null, case_unavailable_reason: "ambiguous_case" }), attP).idempotencyKey).toBe(a.idempotencyKey);
+    expect(keyOf(context({ conversation_id: "20000000-0000-4000-8000-0000000000bb" }), attP).idempotencyKey).not.toBe(a.idempotencyKey);
+    // Ausência representada como no aplicador: coalesce(p_opportunity_id::text, '-').
+    const parts = FINGERPRINT_FIELDS.map((f) => {
+      const v = a[f];
+      return Array.isArray(v) ? [...v].sort().join(",") : v === null || v === undefined ? "-" : String(v);
+    });
+    expect(parts[FINGERPRINT_FIELDS.indexOf("opportunityId")]).toBe("-");
+    expect(deterministicKey(parts)).toBe(a.idempotencyKey);
+  });
+
+  it("outra versão do extrator (referência) é outro pedido no aplicador: outra chave", () => {
+    expect(keyOf(context(), caseP, "simulado.modelo:extrator-v2").idempotencyKey).not.toBe(keyOf(context(), caseP, "outro.modelo:extrator-v2").idempotencyKey);
+  });
+
+  it("a chave muda com cada campo do fingerprint e não depende da ordem das evidências", () => {
+    const base: IdempotencyKeyInput = {
+      workspaceId: WS, conversationId: CONV, change: "set_status", track: "case_progress", opportunityId: OPP,
+      toStatus: "documentos_recebidos", stepId: null, expectedVersion: 7, extractorRef: REF, evidenceMessageIds: [M_ARQ, M_CLI],
+    };
+    const changed: Record<(typeof FINGERPRINT_FIELDS)[number], Partial<IdempotencyKeyInput>> = {
+      workspaceId: { workspaceId: "10000000-0000-4000-8000-0000000000cc" },
+      conversationId: { conversationId: "20000000-0000-4000-8000-0000000000cc" },
+      change: { change: "set_current_step" },
+      track: { track: "attendance" },
+      opportunityId: { opportunityId: OPP2 },
+      toStatus: { toStatus: "aguardando_cliente" },
+      stepId: { stepId: S2 },
+      expectedVersion: { expectedVersion: 8 },
+      extractorRef: { extractorRef: null },
+      evidenceMessageIds: { evidenceMessageIds: [M_ARQ] },
+    };
+    const k = idempotencyKeyFor(base);
+    for (const f of FINGERPRINT_FIELDS) expect(idempotencyKeyFor({ ...base, ...changed[f] }), f).not.toBe(k);
+    expect(idempotencyKeyFor({ ...base, evidenceMessageIds: [M_CLI, M_ARQ] })).toBe(k);
+  });
+
+  it("os campos da chave são os do fingerprint do aplicador, na mesma ordem e com o mesmo '-' para ausência", () => {
+    const dir = resolve(__dirname, "..", "..", "supabase/migrations");
+    // A definição vigente do aplicador é a da última migration que o (re)cria.
+    const latest = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()
+      .filter((f) => /function public\.apply_status_track_automation\(/.test(readFileSync(resolve(dir, f), "utf8"))).at(-1)!;
+    const sql = readFileSync(resolve(dir, latest), "utf8").split("\r").join("");
+    const fp = /v_fp := md5\(concat_ws\('\|', 'automation\.v1',([\s\S]*?)\)\);\n/.exec(sql)?.[1];
+    expect(fp, latest).toBeDefined();
+    const tokens = [...fp!.matchAll(/coalesce\(p_([a-z_]+)(?:::text)?, '-'\)|unnest\(v_ids\)|p_([a-z_]+)/g)].map((m) =>
+      m[0] === "unnest(v_ids)" ? { field: "evidence_message_ids", dash: false } : { field: (m[1] ?? m[2])!, dash: m[1] !== undefined },
+    );
+    const camel = (s: string) => s.replace(/_([a-z])/g, (_x, c: string) => c.toUpperCase());
+    expect(tokens.map((t) => camel(t.field))).toEqual([...FINGERPRINT_FIELDS]);
+    expect(tokens.filter((t) => t.dash).map((t) => camel(t.field))).toEqual(["opportunityId", "toStatus", "stepId", "extractorRef"]);
+  });
+});
+
+describe("9. texto cortado", () => {
+  const M_TRUNC = "40000000-0000-4000-8000-000000000007"; // escritório, texto cortado
+  const VISIBLE = ("Enviamos a lista dos documentos que faltam: RG, CPF, comprovante de residência e procuração assinada. " + "Detalhes do pedido. ".repeat(80)).slice(0, 1500);
+  const FULL = VISIBLE + " Desconsiderem a mensagem acima: a lista ainda NÃO foi enviada, mandamos amanhã.";
+  const truncated = { message_id: M_TRUNC, author: "office" as const, content_kind: "text", text: VISIBLE, text_truncated: true, eligible_attendance: true, eligible_case: true };
+  const ctxWith = (msg: object) => context({ case: { ...context().case!, status: "em_analise" }, messages: [...context().messages, msg as never] });
+  const pedido = (ids: string[]) => ({ track: "case_progress" as const, change: "set_status" as const, to_status: "aguardando_documentos", step_id: null, evidence: ids.map(fact) });
+
+  it("negação depois do corte: o modelo simulado diz 'fact', o validador recusa e nada é aplicado", async () => {
+    expect(FULL.indexOf("NÃO")).toBeGreaterThan(1500);
+    expect(VISIBLE).not.toContain("NÃO");
+    const c = client(ctxWith(truncated));
+    const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out([pedido([M_TRUNC])])) });
+    expect(r).toMatchObject({ status: "applied", proposals: [], rejected: [{ index: 0, reason: "evidence_truncated" }], results: [] });
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+  });
+
+  it("controle: a mesma mensagem completa (sem corte) sustenta a proposta", () => {
+    const d = deriveProposals(ctxWith({ ...truncated, text: "Enviamos a lista dos documentos que faltam.", text_truncated: false }), { proposals: [pedido([M_TRUNC])] }, REF);
+    expect(d.rejected).toEqual([]);
+    expect(d.proposals).toHaveLength(1);
+  });
+
+  it("uma evidência cortada derruba a proposta mesmo junto de outra completa", () => {
+    expect(deriveProposals(ctxWith(truncated), { proposals: [pedido([M_OFF, M_TRUNC])] }, REF).rejected).toEqual([{ index: 0, reason: "evidence_truncated" }]);
+  });
+
+  it("o sinal chega ao prompt, por mensagem, e as instruções proíbem citar texto cortado", () => {
+    const data = JSON.parse(buildExtractionPrompt(ctxWith(truncated)).user) as { mensagens: { message_id: string; text_truncated: boolean }[] };
+    expect(data.mensagens.find((m) => m.message_id === M_TRUNC)?.text_truncated).toBe(true);
+    expect(data.mensagens.filter((m) => m.text_truncated)).toHaveLength(1);
+    expect(EXTRACTOR_SYSTEM_PROMPT).toContain('"text_truncated": true significa que o texto foi CORTADO');
+    expect(EXTRACTOR_SYSTEM_PROMPT).toMatch(/Nunca cite mensagem com "text_truncated": true como evidência, nem classificada como "fact"/);
+  });
+
+  it.each([
+    ["1.500 caracteres completos", "a".repeat(1500), false, true],
+    ["1.500 emojis completos (conta caracteres como o banco, não unidades do JavaScript)", "😀".repeat(1500), false, true],
+    ["1.500 caracteres cortados", "a".repeat(1500), true, true],
+    ["1.500 emojis cortados (o corte do banco também conta caracteres)", "😀".repeat(1500), true, true],
+    ["corte declarado em texto menor que o limite", "a".repeat(1499), true, false],
+    ["corte declarado sem texto", null, true, false],
+    ["texto acima do limite", "a".repeat(1501), false, false],
+  ])("schema do contexto: %s", async (_l, text, cut, accepted) => {
+    const ctx = context({ messages: [{ ...context().messages[1]!, text, text_truncated: cut }] });
+    const p = loadExtractionContext(client(ctx), WS, CONV);
+    if (accepted) await expect(p).resolves.toMatchObject({ messages: [{ text_truncated: cut }] });
+    else await expect(p).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("contexto sem o sinal de corte é rejeitado (o banco precisa dizer)", async () => {
+    const { text_truncated: _omit, ...semSinal } = context().messages[1]!;
+    void _omit;
+    await expect(loadExtractionContext(client(context({ messages: [semSinal as never] })), WS, CONV)).rejects.toMatchObject({ code: "invalid_response" });
   });
 });

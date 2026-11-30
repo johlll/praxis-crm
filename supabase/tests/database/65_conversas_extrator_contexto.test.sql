@@ -1,14 +1,14 @@
 -- pgTAP — Conversas + IA: contexto do EXTRATOR (get_status_automation_context).
 --
 -- Prova: só o processamento interno (service_role) e só com o portão do aplicador aberto; outro escritório é
--- inexistente; só mensagens da própria conversa, em ordem, com autor calculado pelo banco, texto cortado e
+-- inexistente; só mensagens da própria conversa, em ordem, com autor calculado pelo banco, texto cortado com sinal explícito de corte e
 -- elegibilidade temporal por trilha (decisão humana); caso só quando inequívoco e ganho (com roteiro), senão o
 -- motivo; nenhum horário, telefone, nome, papel ou permissão; nada é gravado.
 --
 -- Fixtures do seed: ana=owner no Escritório Um; bruno=owner no Escritório Dois. Dados sintéticos.
 
 begin;
-select plan(34);
+select plan(41);
 
 \set ana    '20000000-0000-0000-0000-000000000001'
 \set bruno  '20000000-0000-0000-0000-000000000002'
@@ -175,10 +175,12 @@ select is((select string_agg(e ->> 'author', ',' order by o) from jsonb_array_el
   'client,office,client,other,client', 'autor calculado pelo banco (cliente, escritório, outro)');
 select is(:'c'::jsonb #>> '{messages,2,content_kind}', 'document', 'o tipo de conteúdo vem do registro (arquivo)');
 select is(length(:'c'::jsonb #>> '{messages,0,text}'), 1500, 'o texto é cortado em 1.500 caracteres');
+select is((select string_agg((e ->> 'text_truncated'), ',' order by o) from jsonb_array_elements(:'c'::jsonb -> 'messages') with ordinality x(e, o)),
+  'true,false,false,false,false', 'corte sinalizado só no texto cortado (texto curto e arquivo sem texto: false)');
 select ok(not exists (
     select 1 from jsonb_array_elements(:'c'::jsonb -> 'messages') e, jsonb_object_keys(e) k
-    where k not in ('message_id', 'author', 'content_kind', 'text', 'eligible_attendance', 'eligible_case')),
-  'cada mensagem só tem id, autor, tipo, texto e elegibilidade (sem horário, telefone, nome, papel)');
+    where k not in ('message_id', 'author', 'content_kind', 'text', 'text_truncated', 'eligible_attendance', 'eligible_case')),
+  'cada mensagem só tem id, autor, tipo, texto, sinal de corte e elegibilidade (sem horário, telefone, nome, papel)');
 select ok(:'c'::jsonb::text !~ '(created_at|origin_time|phone|wa_id|sent_by|actor|role|permission|Xavier)',
   'nenhum horário, telefone, remetente, nome, papel ou permissão no contexto');
 select is((select string_agg((e ->> 'eligible_attendance'), ',' order by o) from jsonb_array_elements(:'c'::jsonb -> 'messages') with ordinality x(e, o)),
@@ -191,6 +193,29 @@ select is(:'c'::jsonb ->> 'case_unavailable_reason', null, 'sem motivo de ausên
 select is(:'c'::jsonb #> '{case,plan}', 'null'::jsonb, 'caso sem roteiro: plan nulo');
 
 select is(pg_temp.ctx(:'ws_um', :'kx', 2) -> 'messages' -> 0 ->> 'message_id', :'m4', 'limite: as N mais recentes, em ordem');
+
+-- Corte explícito: a negação depois do corte não chega ao extrator, e o sinal diz que o texto está incompleto.
+update public.messages
+  set body_text = 'Enviei todos os documentos pedidos (RG, CPF e comprovante).' || repeat(' Detalhes.', 150)
+                  || ' CORREÇÃO: na verdade NÃO enviei nada ainda.'
+  where id = (:'mw')::uuid;
+select pg_temp.ctx(:'ws_um', :'kw') -> 'messages' -> 0 as mc \gset
+select is(:'mc'::jsonb ->> 'text_truncated', 'true', 'negação depois do corte: texto marcado como cortado');
+select ok(:'mc'::jsonb ->> 'text' like 'Enviei todos os documentos%' and :'mc'::jsonb ->> 'text' not like '%NÃO enviei%',
+  'o trecho visível afirma o envio e a negação ficou fora do texto (por isso o sinal é obrigatório)');
+-- Exatamente 1.500 caracteres (acentuados: 3.000 bytes) é texto completo.
+update public.messages set body_text = repeat('ã', 1500) where id = (:'mw')::uuid;
+select pg_temp.ctx(:'ws_um', :'kw') -> 'messages' -> 0 as mc \gset
+select is(:'mc'::jsonb ->> 'text_truncated', 'false', 'exatamente 1.500 caracteres: não é cortado');
+select is(:'mc'::jsonb ->> 'text', repeat('ã', 1500), 'exatamente 1.500 caracteres: chega inteiro');
+update public.messages set body_text = repeat('😀', 1500) where id = (:'mw')::uuid;
+select ok((pg_temp.ctx(:'ws_um', :'kw') #>> '{messages,0,text_truncated}') = 'false'
+  and char_length(pg_temp.ctx(:'ws_um', :'kw') #>> '{messages,0,text}') = 1500,
+  '1.500 emojis: conta caracteres, não bytes — inteiro e não cortado');
+update public.messages set body_text = repeat('ã', 1501) where id = (:'mw')::uuid;
+select ok((pg_temp.ctx(:'ws_um', :'kw') #>> '{messages,0,text_truncated}') = 'true'
+  and char_length(pg_temp.ctx(:'ws_um', :'kw') #>> '{messages,0,text}') = 1500,
+  '1.501 caracteres: cortado em 1.500 e marcado');
 
 -- Decisão humana: a mensagem anterior deixa de ser elegível na trilha decidida, não na outra.
 select pg_temp.u(:'ana', format($q$select set_conversation_attendance_status(%L, 'aguardando_cliente', 0, '{}'::uuid[], null)$q$, :'kx')) ->> 'version' as vh \gset

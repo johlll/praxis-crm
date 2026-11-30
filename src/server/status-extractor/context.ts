@@ -8,21 +8,33 @@ import type { Database } from "@/server/types/database";
  * Contexto autorizado do extrator (docs/decisoes/conversas-extrator.md), lido pela função do banco
  * `get_status_automation_context` (só service_role, só com o portão do aplicador aberto).
  *
- * O banco decide o que entra: só a conversa pedida, deste escritório; autor calculado pelo banco; texto cortado;
+ * O banco decide o que entra: só a conversa pedida, deste escritório; autor calculado pelo banco; texto cortado
+ * em 1.500 caracteres COM o sinal explícito `text_truncated` (texto completo de exatamente 1.500 não é cortado);
  * elegibilidade temporal por trilha; o caso só quando inequívoco e ganho. Não há horário, telefone, nome, papel
  * nem permissão — nada que o extrator pudesse repassar como fato.
  */
+
+/**
+ * Limite do texto por mensagem, em caracteres (pontos de código, como o `left()`/`char_length()` do Postgres; o
+ * `max` do zod 4 conta da mesma forma — um emoji conta 1).
+ */
+export const CONTEXT_TEXT_LIMIT = 1500;
+
+const charLength = (s: string): number => [...s].length;
 
 export const contextMessageSchema = z
   .object({
     message_id: uuidSchema,
     author: z.enum(["client", "office", "other"]),
     content_kind: z.string().min(1).max(40),
-    text: z.string().max(1500).nullable(),
+    text: z.string().max(CONTEXT_TEXT_LIMIT).nullable(),
+    text_truncated: z.boolean(),
     eligible_attendance: z.boolean(),
     eligible_case: z.boolean(),
   })
-  .strict();
+  .strict()
+  // Coerência: só texto que ocupa o limite inteiro pode ter sido cortado.
+  .refine((m) => !m.text_truncated || (m.text !== null && charLength(m.text) === CONTEXT_TEXT_LIMIT));
 
 const stepSchema = z
   .object({ step_id: uuidSchema, position: z.number().int().min(1), name: z.string().min(1).max(80), completed: z.boolean() })

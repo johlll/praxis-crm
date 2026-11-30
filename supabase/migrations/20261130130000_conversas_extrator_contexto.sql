@@ -9,8 +9,9 @@
 --   * o caso SÓ quando inequívoco (vínculo persistido ou caso único do contato, a mesma regra do aplicador) e
 --     ganho, com estado, versão, pausa e roteiro (etapas, posição e se estão concluídas); senão, o motivo;
 --   * as últimas mensagens (no máximo 50), em ordem, com: id, autor calculado pelo banco (cliente, escritório,
---     outro — a mesma classificação do aplicador), tipo de conteúdo, texto (cortado em 1.500 caracteres) e se a
---     mensagem é elegível no tempo para cada trilha (veredito da #358 contra a decisão humana da trilha).
+--     outro — a mesma classificação do aplicador), tipo de conteúdo, texto (cortado em 1.500 caracteres, com
+--     `text_truncated` verdadeiro quando houve corte) e se a mensagem é elegível no tempo para cada trilha
+--     (veredito da #358 contra a decisão humana da trilha).
 -- O que NÃO entrega: horários, telefones, nomes, identidade do remetente, papel, permissão, chave ou qualquer
 -- dado de outra conversa ou escritório. O extrator não recebe nada que possa repassar como "fato" de tempo,
 -- identidade ou autoridade.
@@ -100,6 +101,9 @@ begin
                        when 'office_message' then 'office' else 'other' end,
            'content_kind', m.content_kind,
            'text', left(m.body_text, 1500),
+           -- Corte explícito: o final omitido pode negar ou ressalvar o que aparece. Exatamente 1.500 caracteres
+           -- é texto completo (não cortado); sem texto, nada foi cortado.
+           'text_truncated', coalesce(char_length(m.body_text) > 1500, false),
            'eligible_attendance', private.message_origin_time_evidence_verdict(m.id, v_att.manual_decided_at) = 'eligible',
            'eligible_case', v_reason is null
                             and private.message_origin_time_evidence_verdict(m.id, v_cp.manual_decided_at) = 'eligible'
@@ -127,7 +131,7 @@ end;
 $body$;
 
 comment on function public.get_status_automation_context(uuid, uuid, integer) is
-  'Conversas + IA (extrator): contexto de LEITURA para propor mudanças ao aplicador — situação do atendimento, caso só quando inequívoco e ganho (com roteiro), últimas mensagens com autor calculado pelo banco, texto cortado e elegibilidade temporal por trilha. Sem horários, telefones, nomes, papel ou permissão. Só service_role e só com o portão do aplicador aberto.';
+  'Conversas + IA (extrator): contexto de LEITURA para propor mudanças ao aplicador — situação do atendimento, caso só quando inequívoco e ganho (com roteiro), últimas mensagens com autor calculado pelo banco, texto cortado com sinal explícito de corte e elegibilidade temporal por trilha. Sem horários, telefones, nomes, papel ou permissão. Só service_role e só com o portão do aplicador aberto.';
 
 revoke all on function public.get_status_automation_context(uuid, uuid, integer) from public, anon, authenticated;
 grant execute on function public.get_status_automation_context(uuid, uuid, integer) to service_role;
