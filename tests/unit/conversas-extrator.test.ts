@@ -14,6 +14,9 @@
  * 8. Chave por caso: a chave usa exatamente os campos do fingerprint do aplicador (inclui o caso); a mesma proposta
  *    para casos diferentes gera chaves diferentes; atendimento fica no escopo da conversa, sem caso.
  * 9. Texto cortado: o sinal do banco chega ao prompt e o validador recusa evidência cortada, mesmo como "fact".
+ * 10. Várias propostas para a mesma trilha: no máximo um encaminhamento por alvo e versão; equivalentes escolhidas
+ *     de forma determinística; contraditórias (inclusive status × etapa) descartam o grupo; outra trilha segue.
+ *     Sempre nas duas ordens de resposta, conferindo o que chega ao aplicador.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -459,5 +462,113 @@ describe("9. texto cortado", () => {
     const { text_truncated: _omit, ...semSinal } = context().messages[1]!;
     void _omit;
     await expect(loadExtractionContext(client(context({ messages: [semSinal as never] })), WS, CONV)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+});
+
+describe("10. várias propostas para a mesma trilha", () => {
+  type P = { track: "attendance" | "case_progress"; change: "set_status" | "set_current_step"; to_status: string | null; step_id: string | null; evidence: { message_id: string; statement: "fact" | "request" }[] };
+  const att = (to: string, ...ids: string[]): P => ({ track: "attendance", change: "set_status", to_status: to, step_id: null, evidence: ids.map(fact) });
+  const cst = (to: string, ...ids: string[]): P => ({ track: "case_progress", change: "set_status", to_status: to, step_id: null, evidence: ids.map(fact) });
+  const step = (s: string, ...ids: string[]): P => ({ track: "case_progress", change: "set_current_step", to_status: null, step_id: s, evidence: ids.map(fact) });
+
+  type Run = {
+    proposals: { track: string; idempotencyKey: string; evidenceMessageIds: string[]; opportunityId: string | null; expectedVersion: number }[];
+    rejected: { index: number; reason: string }[];
+  };
+  /** Roda a mesma resposta nas duas ordens, simulando (dry_run) e aplicando; devolve o que chegou ao aplicador. */
+  async function bothOrders(ctx: ExtractionContext, ps: P[]) {
+    const out2 = [];
+    for (const order of [ps, [...ps].reverse()]) {
+      const c = client(ctx);
+      const applied = (await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out(order)) })) as Run & { status: string };
+      const dry = (await runStatusExtraction({ client: client(ctx), workspaceId: WS, conversationId: CONV, env: ON, model: model(out(order)) })) as Run & { status: string };
+      const calls = c.rpc.mock.calls.filter((x) => x[0] === "apply_status_track_automation").map((x) => (x as unknown[])[1] as Record<string, unknown>);
+      expect([applied.status, dry.status]).toEqual(["applied", "dry_run"]);
+      // A mesma seleção na simulação e antes da aplicação; o aplicador recebe exatamente a lista selecionada.
+      expect(dry.proposals).toEqual(applied.proposals);
+      expect(dry.rejected).toEqual(applied.rejected);
+      expect(calls.map((x) => x.p_idempotency_key)).toEqual(applied.proposals.map((p) => p.idempotencyKey));
+      out2.push({ run: applied, calls, order });
+    }
+    const [a, b] = out2 as [(typeof out2)[0], (typeof out2)[0]];
+    // Independente da ordem da resposta: mesmos encaminhamentos e os mesmos motivos para as mesmas propostas.
+    expect(b.run.proposals).toEqual(a.run.proposals);
+    const reasonsByProposal = (x: typeof a) => x.run.rejected.map((r) => [JSON.stringify(x.order[r.index]), r.reason]).sort();
+    expect(reasonsByProposal(b)).toEqual(reasonsByProposal(a));
+    return a;
+  }
+
+  it("equivalentes (mesma mudança, evidências diferentes): um encaminhamento, a mesma escolha nas duas ordens", async () => {
+    const a = await bothOrders(context(), [att("aguardando_escritorio", M_CLI), att("aguardando_escritorio", M_ARQ)]);
+    expect(a.calls).toHaveLength(1);
+    // Escolhida a apoiada na mensagem mais recente do contexto (o arquivo chegou depois do texto).
+    expect(a.calls[0]).toMatchObject({ p_track: "attendance", p_opportunity_id: null, p_expected_version: 4, p_evidence_message_ids: [M_ARQ] });
+    expect(a.run.rejected).toEqual([{ index: 0, reason: "equivalent_proposal" }]);
+  });
+
+  it("equivalentes no roteiro: a escolhida mantém caso, versão esperada e chave por caso", async () => {
+    const a = await bothOrders(context(), [step(S2, M_OFF), step(S2, M_OFF, M_CLI)]);
+    expect(a.calls).toHaveLength(1);
+    const chosen = a.run.proposals[0]!;
+    expect(chosen).toMatchObject({ opportunityId: OPP, expectedVersion: 7, evidenceMessageIds: [M_CLI, M_OFF].sort() });
+    expect(chosen.idempotencyKey).toBe(idempotencyKeyFor(chosen as unknown as IdempotencyKeyInput));
+  });
+
+  it("empate na mensagem mais recente: decide a menor lista de evidências, nas duas ordens", async () => {
+    const a = await bothOrders(context(), [step(S2, M_OFF, M_ARQ), step(S2, M_CLI, M_ARQ)]);
+    expect(a.calls).toHaveLength(1);
+    expect(a.run.proposals[0]!.evidenceMessageIds).toEqual([M_CLI, M_ARQ].sort());
+  });
+
+  it("o mesmo pedido repetido continua 'duplicate', ao lado de uma equivalente", async () => {
+    const a = await bothOrders(context(), [att("aguardando_escritorio", M_ARQ), att("aguardando_escritorio", M_CLI), att("aguardando_escritorio", M_ARQ)]);
+    expect(a.calls).toHaveLength(1);
+    expect(a.run.rejected.map((r) => r.reason).sort()).toEqual(["duplicate", "equivalent_proposal"]);
+  });
+
+  it("contraditórias na mesma trilha: o grupo inteiro é descartado, nas duas ordens, e nada vai ao aplicador", async () => {
+    const ctx = context({ attendance: { status: "novo", version: 4, paused: false } });
+    // Cada uma, sozinha, seria encaminhada.
+    expect(deriveProposals(ctx, { proposals: [att("aguardando_escritorio", M_CLI)] }, REF).proposals).toHaveLength(1);
+    expect(deriveProposals(ctx, { proposals: [att("aguardando_cliente", M_OFF)] }, REF).proposals).toHaveLength(1);
+    const a = await bothOrders(ctx, [att("aguardando_escritorio", M_CLI), att("aguardando_cliente", M_OFF)]);
+    expect(a.calls).toEqual([]);
+    expect(a.run.rejected).toEqual([{ index: 0, reason: "conflicting_proposals" }, { index: 1, reason: "conflicting_proposals" }]);
+  });
+
+  it("status e etapa disputando a mesma versão do caso: conflito, nada encaminhado", async () => {
+    expect(deriveProposals(context(), { proposals: [cst("documentos_recebidos", M_ARQ)] }, REF).proposals).toHaveLength(1);
+    expect(deriveProposals(context(), { proposals: [step(S2, M_OFF)] }, REF).proposals).toHaveLength(1);
+    const a = await bothOrders(context(), [cst("documentos_recebidos", M_ARQ), step(S2, M_OFF)]);
+    expect(a.calls).toEqual([]);
+    expect(a.run.rejected.map((r) => r.reason)).toEqual(["conflicting_proposals", "conflicting_proposals"]);
+  });
+
+  it("uma equivalente a mais não salva um grupo em conflito", async () => {
+    const a = await bothOrders(context(), [cst("documentos_recebidos", M_ARQ), step(S2, M_OFF), step(S2, M_OFF, M_CLI)]);
+    expect(a.calls).toEqual([]);
+    expect(a.run.rejected.map((r) => r.reason)).toEqual(Array(3).fill("conflicting_proposals"));
+  });
+
+  it("proposta inválida ao lado de uma válida da mesma trilha: a inválida não cria conflito e a válida segue", async () => {
+    const ctx = context({ attendance: { status: "novo", version: 4, paused: false } });
+    const invalida = { ...att("aguardando_cliente", M_OFF), evidence: [{ message_id: M_OFF, statement: "request" as const }] };
+    const a = await bothOrders(ctx, [att("aguardando_escritorio", M_CLI), invalida, cst("concluido", M_ARQ)]);
+    expect(a.calls).toHaveLength(1);
+    expect(a.calls[0]).toMatchObject({ p_track: "attendance", p_to_status: "aguardando_escritorio", p_evidence_message_ids: [M_CLI] });
+    expect(a.run.rejected).toEqual([{ index: 1, reason: "non_fact_evidence" }, { index: 2, reason: "not_in_catalog" }]);
+  });
+
+  it("conflito no andamento acompanhado de atendimento válido: só o atendimento chega ao aplicador", async () => {
+    const a = await bothOrders(context(), [cst("documentos_recebidos", M_ARQ), att("aguardando_escritorio", M_CLI), step(S2, M_OFF)]);
+    expect(a.calls).toHaveLength(1);
+    expect(a.calls[0]).toMatchObject({ p_track: "attendance", p_opportunity_id: null, p_expected_version: 4, p_evidence_message_ids: [M_CLI] });
+    expect(a.run.rejected).toEqual([{ index: 0, reason: "conflicting_proposals" }, { index: 2, reason: "conflicting_proposals" }]);
+  });
+
+  it("atendimento e andamento válidos juntos: dois encaminhamentos, atendimento primeiro, em qualquer ordem", async () => {
+    const a = await bothOrders(context(), [cst("documentos_recebidos", M_ARQ), att("aguardando_escritorio", M_CLI)]);
+    expect(a.calls.map((x) => [x.p_track, x.p_opportunity_id, x.p_expected_version])).toEqual([["attendance", null, 4], ["case_progress", OPP, 7]]);
+    expect(a.run.rejected).toEqual([]);
   });
 });

@@ -79,6 +79,7 @@ export async function runStatusExtraction(input: ExtractionRunInput): Promise<Ex
   if (!parsed.ok) return { status: "invalid_model_output", reason: parsed.reason };
 
   const extractorRef = sanitizeRef(`${input.model.id}:${prompt.promptVersion}`);
+  // Validação individual + seleção por alvo: a MESMA lista é devolvida na simulação e encaminhada ao aplicador.
   const { proposals, rejected } = deriveProposals(context, parsed.output, extractorRef);
   if (!extractorApplyEnabled(input.env)) return { status: "dry_run", proposals, rejected, results: [] };
 

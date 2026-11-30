@@ -107,9 +107,29 @@ possa repassar como fato de tempo, identidade ou autoridade.
   - propostas de atendimento ficam no escopo da conversa, sem caso (`-`), qualquer que seja o caso do contexto;
   - outra versão do extrator (modelo ou prompt) é outro pedido para o aplicador e recebe outra chave.
   Um teste lê o fingerprint da migration vigente do aplicador e confere campos, ordem e ausência.
+- **Várias propostas para a mesma trilha** (seleção por alvo, `selectByTarget`). Depois da validação individual e
+  antes de qualquer encaminhamento, as propostas válidas são agrupadas pelo **alvo efetivo da trilha** e pela
+  versão esperada:
+  - atendimento pertence à conversa;
+  - andamento e roteiro pertencem ao caso e formam **um só grupo**: no aplicador, mudar o status do andamento e
+    mudar a etapa atual incrementam a mesma versão da trilha do caso.
+
+  Em cada grupo:
+  - **mesma mudança** (mesmo status ou mesma etapa) → no máximo um encaminhamento. Com evidências diferentes, a
+    escolha é determinística e independente da ordem da resposta: primeiro a proposta apoiada na mensagem mais
+    recente do contexto; no empate, a menor lista de ids de evidência ordenada. As outras ficam como `duplicate`
+    (mesmo pedido, mesma chave) ou `equivalent_proposal`;
+  - **mudanças diferentes** (status × status, status × etapa, etapa × etapa) → o grupo inteiro é descartado com
+    `conflicting_proposals`; nada é encaminhado para aquele alvo e o CRM fica como está.
+
+  Grupos diferentes não interferem: um conflito no andamento não impede uma proposta válida de atendimento.
+  Proposta inválida não participa da seleção, então não cria conflito. A escolhida mantém as verificações de
+  evidência, a chave por caso e a versão esperada. A **mesma lista** é devolvida na simulação e encaminhada ao
+  aplicador, em ordem fixa: atendimento antes do caso, depois pela chave.
 - Motivos de descarte (códigos): `not_in_catalog`, `no_unambiguous_case`, `evidence_not_in_context`,
   `evidence_repeated`, `evidence_not_eligible`, `evidence_truncated`, `non_fact_evidence`,
-  `evidence_kind_insufficient`, `step_not_pending_after_current`, `status_unchanged`, `track_paused`, `duplicate`.
+  `evidence_kind_insufficient`, `step_not_pending_after_current`, `status_unchanged`, `track_paused`, `duplicate`,
+  `equivalent_proposal`, `conflicting_proposals`.
 
 ### O que o extrator nunca faz
 
@@ -144,7 +164,10 @@ fictícias e reais anonimizadas, e só então discutir ativação.
   isolamento; chave por caso (mesma proposta → mesma chave; casos diferentes → chaves diferentes; atendimento sem
   caso; coerência com o fingerprint do aplicador); texto cortado (negação depois do corte classificada como
   `fact` pelo modelo simulado e recusada sem chamar o aplicador; controle com o texto completo; sinal no prompt;
-  esquema do contexto no limite). `conversas-aplicador-alvo.test.ts`: forma da correção do alvo.
+  esquema do contexto no limite); várias propostas para a mesma trilha, sempre nas duas ordens de resposta e
+  conferindo as chamadas ao aplicador (equivalentes, empate, repetição, contraditórias, status × etapa na mesma
+  versão, inválida ao lado de válida, conflito no andamento com atendimento válido, duas trilhas válidas).
+  `conversas-aplicador-alvo.test.ts`: forma da correção do alvo.
 
 ### Comprovado por fixtures × pendente de YCloud real e de modelo real
 

@@ -1,7 +1,7 @@
 # Praxis — ponto de retomada
 
 Atualizado em 30/11/2026 (horário de Brasília), na branch `feat/conversas-extrator` (sincronização da #366 com a
-`main` e correções das pendências 1 e 2 do extrator).
+`main` e correções das pendências 1, 2 e 5 do extrator).
 
 Registro de onde cada frente parou. **Não é consulta em tempo real**: antes de qualquer ação externa, reconferir a
 `main`, os HEADs das PRs, o histórico de migrations do banco hospedado e as travas. Ao retomar uma frente pausada,
@@ -170,17 +170,22 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 
 ### Pendências da revisão, antes de conectar um modelo
 
-1. **Corrigido na #366 em 30/11** (falta revisão): a chave determinística usa exatamente os campos do fingerprint
-   do aplicador, na mesma ordem, e inclui o caso (`opportunity_id`) nas propostas de andamento; atendimento fica no
-   escopo da conversa, sem caso (`-`). Testes: mesma proposta → mesma chave; casos diferentes → chaves
-   diferentes; campos, ordem e ausência conferidos contra o fingerprint da migration vigente.
-2. **Corrigido na #366 em 30/11** (falta revisão): o banco devolve `text_truncated` por mensagem (exatamente 1.500
-   caracteres não é corte), o prompt (`extrator-v2`) recebe o sinal e proíbe citá-lo, e o validador recusa
-   evidência cortada (`evidence_truncated`) mesmo classificada como fato. Testado com uma negação depois do corte.
+1. **Corrigido na #366 em 30/11, aprovado na revisão (commit `c486ad7`)**: a chave determinística usa exatamente os
+   campos do fingerprint do aplicador, na mesma ordem, e inclui o caso (`opportunity_id`) nas propostas de
+   andamento; atendimento fica no escopo da conversa, sem caso (`-`). Testes: mesma proposta → mesma chave; casos
+   diferentes → chaves diferentes; campos, ordem e ausência conferidos contra o fingerprint da migration vigente.
+2. **Corrigido na #366 em 30/11, aprovado na revisão (commit `c486ad7`)**: o banco devolve `text_truncated` por
+   mensagem (exatamente 1.500 caracteres não é corte), o prompt (`extrator-v2`) recebe o sinal e proíbe citá-lo, e
+   o validador recusa evidência cortada (`evidence_truncated`) mesmo classificada como fato. Testado com uma
+   negação depois do corte.
 3. Retirar campos de nome e telefone não anonimiza: o corpo das mensagens ainda pode conter dados pessoais.
 4. Disparo e local do processamento fazem parte da entrega funcional, não são detalhe para adiar sem prazo.
-5. Avaliar várias propostas para a mesma trilha, sem sobrescrever versões nem escolher entre contraditórias pela
-   ordem da resposta.
+5. **Corrigido na #366 em 30/11** (falta revisão): depois da validação individual, as propostas válidas são
+   agrupadas pelo alvo efetivo da trilha e pela versão (atendimento → conversa; andamento e roteiro → caso, num
+   grupo só, porque compartilham a versão no aplicador). Mesma mudança → um encaminhamento, escolhido sem depender
+   da ordem da resposta (mensagem mais recente, depois a menor lista de evidências). Mudanças diferentes → o grupo
+   inteiro é descartado (`conflicting_proposals`) e o CRM fica como está; outra trilha segue. A mesma seleção vale
+   na simulação e antes da aplicação.
 
 ### Autorização registrada para quando a frente for retomada (NÃO é ordem para executar agora)
 
@@ -196,7 +201,7 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 ### Como retomar, quando houver ordem
 
 1. Reconferir #366, `main`, histórico de migrations e travas.
-2. Revisar as correções das pendências 1 e 2 (já com regressão) e resolver as demais que bloqueiam a avaliação.
+2. Revisar a correção da pendência 5 (já com regressão) e resolver as pendências 3 e 4 antes da avaliação.
 3. Adaptador para `gpt-6-luna` (conforme disponibilidade na conta): credencial exclusiva, resposta estruturada,
    sem ferramentas ou navegação, com limites de entrada, saída, tempo e custo.
 4. Testar com conversas fictícias e aplicação desligada, dentro dos US$ 2.

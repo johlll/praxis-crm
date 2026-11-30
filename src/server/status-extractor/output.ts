@@ -21,7 +21,9 @@ import type { ContextMessage, ExtractionContext } from "@/server/status-extracto
  *   - escritório, conversa, caso, VERSÃO esperada e chave de idempotência vêm do contexto e do conteúdo — nunca do
  *     modelo. A chave é derivada exatamente dos campos do fingerprint do aplicador (ver `idempotencyKeyFor`): a
  *     mesma proposta sobre o mesmo estado gera a mesma chave (repetição devolve a mesma decisão no aplicador), e
- *     pedidos que o aplicador distingue (outro caso, outra versão do extrator) nunca compartilham chave.
+ *     pedidos que o aplicador distingue (outro caso, outra versão do extrator) nunca compartilham chave;
+ *   - depois da validação individual, seleção por ALVO (`selectByTarget`): no máximo um encaminhamento por alvo e
+ *     versão; mudanças diferentes disputando a mesma trilha e versão descartam o grupo inteiro.
  */
 
 export const EXTRACTOR_STATEMENTS = ["fact", "request", "hypothesis", "negation", "quotation"] as const;
@@ -79,7 +81,10 @@ export type ProposalRejection =
   | "step_not_pending_after_current"
   | "status_unchanged"
   | "track_paused"
-  | "duplicate";
+  // Seleção por alvo (depois da validação individual):
+  | "duplicate" // o mesmo pedido (mesma chave) já foi encaminhado
+  | "equivalent_proposal" // mesma mudança, mesmo alvo e versão, outras evidências: outra proposta foi a escolhida
+  | "conflicting_proposals"; // mudanças diferentes disputando a mesma trilha e versão: o grupo inteiro é descartado
 
 const ATTENDANCE_RULES: Record<string, { from: readonly string[]; kinds: readonly ("client" | "client_file" | "office")[] }> = {
   aguardando_escritorio: { from: ["nao_informado", "novo", "aguardando_cliente"], kinds: ["client", "client_file"] },
@@ -147,11 +152,67 @@ export type DerivedProposals = {
   rejected: { index: number; reason: ProposalRejection }[];
 };
 
+/** Proposta que passou na validação individual, ainda sem a seleção por alvo. */
+type Candidate = {
+  index: number;
+  proposal: StatusAutomationProposal & { idempotencyKey: string; evidenceMessageIds: string[] };
+  /** Alvo efetivo da trilha + versão compartilhada: atendimento → conversa; andamento e roteiro → caso. */
+  target: string;
+  /** A mudança pedida (o que o aplicador gravaria). */
+  change: string;
+  /** Posição, no contexto, da evidência mais recente (o contexto vem em ordem de chegada). */
+  latest: number;
+};
+
+/**
+ * Ordem de escolha entre propostas EQUIVALENTES (mesma mudança, mesmo alvo e versão, evidências diferentes), só
+ * entre as já validadas e independente da ordem da resposta do modelo: primeiro a apoiada na mensagem mais recente
+ * do contexto; depois a menor lista de ids de evidência ordenada (ids diferentes — a mesma lista seria o mesmo
+ * pedido, `duplicate`).
+ */
+function preferred(a: Candidate, b: Candidate): number {
+  if (a.latest !== b.latest) return b.latest - a.latest;
+  const ea = a.proposal.evidenceMessageIds.join(",");
+  const eb = b.proposal.evidenceMessageIds.join(",");
+  return ea < eb ? -1 : ea > eb ? 1 : 0;
+}
+
+/**
+ * Seleção por alvo, depois da validação individual e antes de qualquer encaminhamento (a MESMA lista vale para a
+ * simulação e para a aplicação). Agrupa pelo alvo efetivo da trilha e pela versão esperada:
+ *   - uma única mudança no grupo → no máximo um encaminhamento (a escolhida por `preferred`); as outras ficam como
+ *     `duplicate` (mesma chave) ou `equivalent_proposal`;
+ *   - mudanças diferentes no grupo (status × status, status × etapa, etapa × etapa: andamento e roteiro
+ *     compartilham a versão do caso no aplicador) → todas descartadas com `conflicting_proposals`; nada é
+ *     encaminhado para aquele alvo e o CRM fica como está. Outros grupos seguem normalmente.
+ */
+function selectByTarget(candidates: Candidate[]): { proposals: StatusAutomationProposal[]; rejected: DerivedProposals["rejected"] } {
+  const groups = new Map<string, Candidate[]>();
+  for (const c of candidates) groups.set(c.target, [...(groups.get(c.target) ?? []), c]);
+  const proposals: (StatusAutomationProposal & { idempotencyKey: string })[] = [];
+  const rejected: DerivedProposals["rejected"] = [];
+  for (const group of groups.values()) {
+    if (new Set(group.map((c) => c.change)).size > 1) {
+      for (const c of group) rejected.push({ index: c.index, reason: "conflicting_proposals" });
+      continue;
+    }
+    const [chosen, ...others] = [...group].sort(preferred);
+    proposals.push(chosen!.proposal);
+    for (const c of others) {
+      rejected.push({ index: c.index, reason: c.proposal.idempotencyKey === chosen!.proposal.idempotencyKey ? "duplicate" : "equivalent_proposal" });
+    }
+  }
+  // Ordem do encaminhamento também independente da resposta: atendimento antes do caso, depois pela chave.
+  const rank = (p: StatusAutomationProposal) => (p.track === "attendance" ? 0 : 1);
+  proposals.sort((a, b) => rank(a) - rank(b) || (a.idempotencyKey < b.idempotencyKey ? -1 : 1));
+  return { proposals, rejected };
+}
+
 export function deriveProposals(context: ExtractionContext, output: ModelOutput, extractorRef: string): DerivedProposals {
   const byId = new Map(context.messages.map((m) => [m.message_id, m]));
-  const proposals: StatusAutomationProposal[] = [];
+  const position = new Map(context.messages.map((m, i) => [m.message_id, i]));
+  const candidates: Candidate[] = [];
   const rejected: DerivedProposals["rejected"] = [];
-  const seen = new Set<string>();
 
   output.proposals.forEach((p, index) => {
     const reject = (reason: ProposalRejection) => rejected.push({ index, reason });
@@ -205,12 +266,17 @@ export function deriveProposals(context: ExtractionContext, output: ModelOutput,
       evidenceMessageIds: [...ids].sort(),
       extractorRef,
     };
-    const key = idempotencyKeyFor(request);
-    if (seen.has(key)) return reject("duplicate");
-    seen.add(key);
-
-    proposals.push({ ...request, idempotencyKey: key });
+    candidates.push({
+      index,
+      proposal: { ...request, idempotencyKey: idempotencyKeyFor(request) },
+      target: isAttendance
+        ? `attendance:${context.conversation_id}:v${track.version}`
+        : `case_progress:${context.case!.opportunity_id}:v${track.version}`,
+      change: `${p.change}:${p.to_status ?? "-"}:${p.step_id ?? "-"}`,
+      latest: Math.max(...ids.map((id) => position.get(id)!)),
+    });
   });
 
-  return { proposals, rejected };
+  const selected = selectByTarget(candidates);
+  return { proposals: selected.proposals, rejected: [...rejected, ...selected.rejected].sort((a, b) => a.index - b.index) };
 }
