@@ -1,5 +1,5 @@
 /**
- * Conversas + IA — aplicador: alvo estável até a gravação (20261126120000). A prova de comportamento é a
+ * Conversas + IA — aplicador: alvo estável até a gravação (20261130120000). A prova de comportamento é a
  * concorrência real (scripts/aplicador-concurrency-check.sh, cenários 7 e 8); aqui, a forma da correção.
  */
 import { readdirSync, readFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { applyStatusTrackAutomation } from "@/server/status-automation/apply";
 
 const root = resolve(__dirname, "..", "..");
 const read = (p: string) => readFileSync(resolve(root, p), "utf8").split("\r").join("");
-const FILE = "20261126120000_conversas_aplicador_alvo_estavel.sql";
+const FILE = "20261130120000_conversas_aplicador_alvo_estavel.sql";
 const fix = read(`supabase/migrations/${FILE}`);
 const published = read("supabase/migrations/20261125120000_conversas_aplicador_automatico.sql");
 const body = (sql: string) => {
@@ -20,9 +20,14 @@ const body = (sql: string) => {
 };
 
 describe("migration do alvo estável", () => {
-  it("vem depois do aplicador publicado", () => {
+  it("vem depois do aplicador publicado, e nenhuma migration no meio redefine a função", () => {
     const m = readdirSync(resolve(root, "supabase/migrations")).filter((f) => f.endsWith(".sql")).sort();
-    expect(m[m.indexOf(FILE) - 1]).toBe("20261125120000_conversas_aplicador_automatico.sql");
+    const from = m.indexOf("20261125120000_conversas_aplicador_automatico.sql");
+    const to = m.indexOf(FILE);
+    expect(from).toBeGreaterThanOrEqual(0);
+    expect(to).toBeGreaterThan(from);
+    const between = m.slice(from + 1, to).filter((f) => /public\.apply_status_track_automation\(/.test(read(`supabase/migrations/${f}`)));
+    expect(between).toEqual([]);
   });
 
   it("é a MESMA função (mesma assinatura), só com linhas acrescentadas ao corpo publicado", () => {

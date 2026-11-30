@@ -1,7 +1,7 @@
 # Conversas + IA — extrator de propostas de status
 
-Migrations: `20261126120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador) e
-`20261126130000_conversas_extrator_contexto.sql` (leitura do contexto). Ambas aditivas; **só valem depois de
+Migrations: `20261130120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador) e
+`20261130130000_conversas_extrator_contexto.sql` (leitura do contexto). Ambas aditivas; **só valem depois de
 aplicadas no hospedado**, com autorização. Dependem do aplicador (`20261125120000`, #365) e do horário de origem
 (`20261124120000`, #358), já publicados.
 
@@ -23,7 +23,7 @@ Com o aplicador esperando a trilha:
 Na primeira rodada, a trilha ficou presa por outra proposta do aplicador recusada depois da trava (caminho real,
 sem mudar a versão).
 
-**Correção** (`20261126120000`, mesma função e assinatura, só acrescenta as travas): tudo o que decide o alvo é
+**Correção** (`20261130120000`, mesma função e assinatura, só acrescenta as travas): tudo o que decide o alvo é
 **travado antes de ser lido e antes da trava da trilha**, e fica travado até a gravação:
 
 | O que pode mudar o alvo | Trava do aplicador | Efeito no escritor |
@@ -118,7 +118,7 @@ fictícias e reais anonimizadas, e só então discutir ativação.
 
 ## Testes
 
-- pgTAP `63_conversas_extrator_contexto` (34): superfície e portão; outro escritório; ordem, autor, corte,
+- pgTAP `65_conversas_extrator_contexto` (34): superfície e portão; outro escritório; ordem, autor, corte,
   elegibilidade por trilha; nenhum horário, telefone, nome, papel ou permissão; caso indisponível com motivo;
   roteiro; nada gravado.
 - Concorrência real: cenários 7 e 8 de `aplicador-concurrency-check.sh` (alvo estável, `target_busy`).
