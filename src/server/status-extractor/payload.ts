@@ -134,8 +134,3 @@ export function buildExtractionPayload(context: ExtractionContext): { payload: E
     refs: { messages: messageRefs, steps: stepRefs },
   };
 }
-
-/** Há ao menos uma mensagem que o modelo poderia citar? Sem ela, nenhuma chamada é feita. */
-export function hasCitableMessage(payload: ExtractionPayload): boolean {
-  return payload.mensagens.some((m) => m.eligible_attendance || m.eligible_case);
-}

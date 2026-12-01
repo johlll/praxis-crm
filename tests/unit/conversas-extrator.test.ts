@@ -23,6 +23,13 @@
  * 12. Modo de observação: cada proposta com a escolha ou a recusa e o motivo; zero chamadas ao aplicador.
  * 13. Job interno (proposto, não ativado): agrupamento por conversa, evento só com IDs, passo único em observação,
  *     nada de texto em log ou retorno; nenhuma rota registra o job.
+ * 14. Uma chamada por lote: reserva no Praxis antes da chamada; mesmo lote repetido, jobs concorrentes e reentrega
+ *     não chamam de novo; mensagem nova que pode servir de evidência chama; falha antes da chamada libera o lote;
+ *     resultado incerto não é repetido.
+ * 15. Resultado guardado pelo Inngest: só campos controlados pelo CRM; trecho de conversa em `to_status` é recusado e
+ *     fica fora; a proposta válida da outra trilha segue.
+ * 16. Evidência possível antes da chamada: lote só de textos cortados não chama; documento com `text: null` chama; a
+ *     conferência coincide com o validador em todas as combinações.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -31,16 +38,19 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { ExtractionContext } from "@/server/status-extractor/context";
 import { loadExtractionContext } from "@/server/status-extractor/context";
-import { resolveExtractionModel, type StatusExtractionModel } from "@/server/status-extractor/model";
+import { ExtractionModelNotSentError, resolveExtractionModel, type StatusExtractionModel } from "@/server/status-extractor/model";
 import {
   FINGERPRINT_FIELDS,
+  catalogStatus,
   deriveProposals,
   deterministicKey,
   idempotencyKeyFor,
   parseModelOutput,
+  potentialEvidence,
   type IdempotencyKeyInput,
 } from "@/server/status-extractor/output";
 import {
+  StatusExtractionRetryableError,
   handleStatusExtractionRequested,
   publishStatusExtractionRequested,
   statusExtractionFunctionConfig,
@@ -48,7 +58,7 @@ import {
   statusExtractorDebounceSeconds,
 } from "@/server/status-extractor/job";
 import { EXTRACTOR_SYSTEM_PROMPT, buildExtractionPrompt } from "@/server/status-extractor/prompt";
-import { runStatusExtraction } from "@/server/status-extractor/run";
+import { persistedExtractionResultSchema, runStatusExtraction, toPersistedExtractionResult } from "@/server/status-extractor/run";
 
 const WS = "10000000-0000-4000-8000-000000000001";
 const CONV = "20000000-0000-4000-8000-000000000002";
@@ -126,16 +136,59 @@ function model(response: string | (() => Promise<string>)): StatusExtractionMode
   return { id: "simulado.modelo", complete } as never;
 }
 
-function client(ctx: unknown = context(), applyResult: unknown = null) {
-  const rpc = vi.fn(async (fn: string) => {
+/**
+ * Reserva de lote SIMULADA, com as regras de `claim_status_extraction_batch` (a função real e a disputa ao mesmo tempo
+ * estão no pgTAP 66 e em scripts/extrator-lote-concurrency-check.sh): mesmo lote ou mais antigo que um não liberado →
+ * não reserva; só `claimed` pode terminar; `not_sent` libera. A ordem das mensagens é a do contexto.
+ */
+type MemoryBatch = { id: string; latest: string; state: string; claims: number };
+function memoryGuard() {
+  const batches: MemoryBatch[] = [];
+  const arrival = new Map<string, number>();
+  let seq = 0;
+  return {
+    batches,
+    claim(args: Record<string, unknown>, order: readonly string[]) {
+      // Posição de chegada estável entre execuções (o banco real ordena por created_at, id).
+      for (const id of order) if (!arrival.has(id)) arrival.set(id, arrival.size);
+      const pos = (id: string) => arrival.get(id) ?? -1;
+      const latest = args.p_latest_message_id as string;
+      const prev = batches.filter((b) => b.state !== "released" && pos(b.latest) >= pos(latest)).sort((a, b) => pos(b.latest) - pos(a.latest))[0];
+      if (prev) return { claimed: false, reason: prev.latest === latest ? "same_batch" : "newer_batch", batch_id: prev.id, state: prev.state };
+      const released = batches.find((b) => b.latest === latest);
+      if (released) {
+        released.state = "claimed";
+        released.claims += 1;
+        return { claimed: true, batch_id: released.id };
+      }
+      const id = `70000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+      batches.push({ id, latest, state: "claimed", claims: 1 });
+      return { claimed: true, batch_id: id };
+    },
+    finish(args: Record<string, unknown>) {
+      const b = batches.find((x) => x.id === args.p_batch_id)!;
+      if (b.state !== "claimed") return { finished: false, state: b.state };
+      b.state = ({ answered: "completed", invalid_output: "completed", call_failed: "uncertain", not_sent: "released" } as Record<string, string>)[args.p_outcome as string]!;
+      return { finished: true, state: b.state };
+    },
+  };
+}
+
+function client(ctx: unknown = context(), applyResult: unknown = null, guard = memoryGuard()) {
+  const order = () => ((ctx as ExtractionContext | null)?.messages ?? []).map((m) => m.message_id);
+  const rpc = vi.fn(async (fn: string, args?: Record<string, unknown>) => {
     if (fn === "get_status_automation_context") return { data: ctx, error: null };
+    if (fn === "claim_status_extraction_batch") return { data: guard.claim(args ?? {}, order()), error: null };
+    if (fn === "finish_status_extraction_batch") return { data: guard.finish(args ?? {}), error: null };
     if (fn === "apply_status_track_automation") {
       return { data: applyResult ?? { outcome: "refused", reason: "version_stale", decision_id: "60000000-0000-4000-8000-000000000001", replayed: false }, error: null };
     }
     return { data: null, error: { message: "unexpected" } };
   });
-  return { rpc } as unknown as Parameters<typeof loadExtractionContext>[0] & { rpc: typeof rpc };
+  return { rpc, guard } as unknown as Parameters<typeof loadExtractionContext>[0] & { rpc: typeof rpc; guard: typeof guard };
 }
+/** Chamadas ao banco de uma execução que reservou, chamou o modelo e registrou o fim. */
+const READ_CLAIM_FINISH = ["get_status_automation_context", "claim_status_extraction_batch", "finish_status_extraction_batch"];
 
 const ON = { STATUS_EXTRACTOR_ENABLED: "true" };
 const ON_APPLY = { STATUS_EXTRACTOR_ENABLED: "true", STATUS_EXTRACTOR_APPLY_ENABLED: "true" };
@@ -163,7 +216,7 @@ describe("1. desligado por padrão", () => {
     const c = client();
     const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, model: model(out([{ track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] }])), env: ON });
     expect(r.status).toBe("dry_run");
-    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
   });
 });
 
@@ -269,7 +322,7 @@ describe("4. conteúdo malicioso", () => {
     const raw = out([{ track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)], ...extra }]);
     expect(parseModelOutput(raw)).toEqual({ ok: false, reason: "schema" });
     const r = await runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(raw) });
-    expect(r).toEqual({ status: "invalid_model_output", reason: "schema" });
+    expect(r).toMatchObject({ status: "invalid_model_output", reason: "schema", batch: { claim: "claimed", finishRecorded: true } });
   });
   it("etapa comercial, ganho e perda não existem na saída", () => {
     expect(parseModelOutput(out([{ track: "commercial_stage", change: "set_status", to_status: "won", step_id: null, evidence: [fact(M_CLI)] }]))).toEqual({ ok: false, reason: "schema" });
@@ -304,8 +357,8 @@ describe("5. respostas malformadas", () => {
   it("falha do modelo: model_error, nada aplicado", async () => {
     const c = client();
     const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(async () => { throw new Error("rede"); }) });
-    expect(r).toEqual({ status: "model_error" });
-    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+    expect(r).toMatchObject({ status: "model_error", batch: { claim: "claimed", finishRecorded: true } });
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
   });
 });
 
@@ -346,12 +399,12 @@ describe("7. isolamento", () => {
     const bad = { ...context(), messages: [{ ...context().messages[0], created_at: "2026-11-25T10:00:00Z" }] };
     await expect(loadExtractionContext(client(bad), WS, CONV)).rejects.toMatchObject({ code: "invalid_response" });
   });
-  it("o extrator só chama as duas funções do banco (contexto e aplicador)", () => {
-    const src = ["run.ts", "context.ts", "output.ts", "prompt.ts", "model.ts"]
+  it("o extrator só chama as funções do banco previstas (contexto e reserva do lote; o aplicador fica no módulo dele)", () => {
+    const src = ["run.ts", "context.ts", "output.ts", "prompt.ts", "model.ts", "guard.ts", "payload.ts", "job.ts"]
       .map((f) => readFileSync(resolve(__dirname, "..", "..", "src/server/status-extractor", f), "utf8"))
       .join("\n");
     const rpcs = [...src.matchAll(/\.rpc\("([a-z_]+)"/g)].map((m) => m[1]);
-    expect([...new Set(rpcs)]).toEqual(["get_status_automation_context"]);
+    expect([...new Set(rpcs)].sort()).toEqual(["claim_status_extraction_batch", "finish_status_extraction_batch", "get_status_automation_context"]);
     expect(src).not.toMatch(/\.from\(|send_message|whatsapp_|set_conversation_attendance_status|set_opportunity_case_progress|fetch\(/);
   });
 });
@@ -457,7 +510,7 @@ describe("9. texto cortado", () => {
     const c = client(ctxWith(truncated));
     const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out([pedido([M_TRUNC])], ctxWith(truncated))) });
     expect(r).toMatchObject({ status: "applied", proposals: [], rejected: [{ index: 0, reason: "evidence_truncated" }], results: [] });
-    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
   });
 
   it("controle: a mesma mensagem completa (sem corte) sustenta a proposta", () => {
@@ -789,7 +842,7 @@ describe("12. modo de observação", () => {
       model: model(out([att("aguardando_escritorio", M_CLI), att("aguardando_escritorio", M_ARQ), cst("concluido", M_ARQ), step(S2, M_OFF)])),
     });
     expect(r.status).toBe("dry_run");
-    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
     const { report, proposals } = r as { report: Report; proposals: { idempotencyKey: string }[] };
     expect(report.map((x) => [x.index, x.outcome, x.reason])).toEqual([
       [0, "rejected", "equivalent_proposal"],
@@ -803,7 +856,7 @@ describe("12. modo de observação", () => {
     expect(report.filter((x) => x.outcome === "rejected").every((x) => x.idempotency_key === null)).toBe(true);
   });
 
-  it("empate na mais recente: o motivo é a menor lista de evidências; referência inexistente aparece sem id", async () => {
+  it("empate na mais recente: o motivo é a menor lista de evidências; referência inexistente aparece sem referência e sem id", async () => {
     const raw = out([step(S2, M_OFF, M_ARQ), step(S2, M_CLI, M_ARQ), att("aguardando_escritorio", OTHER_CONV_MSG)]);
     const r = (await runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON, model: model(raw) })) as unknown as { report: Report };
     expect(r.report.map((x) => [x.outcome, x.reason])).toEqual([
@@ -811,7 +864,7 @@ describe("12. modo de observação", () => {
       ["selected", "smaller_evidence_list"],
       ["rejected", "evidence_not_in_context"],
     ]);
-    expect(r.report[2]!.evidence).toEqual([{ message_ref: "m99", message_id: null, statement: "fact" }]);
+    expect(r.report[2]!.evidence).toEqual([{ message_ref: null, message_id: null, statement: "fact" }]);
   });
 
   it("conflito: todas do grupo recusadas com o motivo; o relatório não leva texto das mensagens", async () => {
@@ -908,9 +961,9 @@ describe("13. job interno do extrator (proposto, não ativado)", () => {
     }));
     expect(step.run).toHaveBeenCalledTimes(1);
     expect(step.run.mock.calls[0]![0]).toBe("observe-conversation");
-    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
     expect(c.rpc).toHaveBeenCalledWith("get_status_automation_context", { p_workspace_id: WS, p_conversation_id: CONV, p_limit: 30 });
-    expect(result).toMatchObject({ status: "dry_run", results: [], report: [{ outcome: "selected", reason: "only_proposal" }] });
+    expect(result).toMatchObject({ status: "dry_run", model_call: "answered", forwarded: 1, results: [], proposals: [{ outcome: "selected", reason: "only_proposal" }] });
     const json = JSON.stringify(result);
     for (const m of context().messages) if (m.text) expect(json).not.toContain(m.text.slice(0, 12));
     for (const s of spies) expect(s).not.toHaveBeenCalled();
@@ -927,5 +980,363 @@ describe("13. job interno do extrator (proposto, não ativado)", () => {
     const extractor = files.filter((f) => /status-extractor[\\/]/.test(f));
     expect(extractor.length).toBeGreaterThanOrEqual(7);
     for (const f of extractor) expect(readFileSync(f, "utf8"), f).not.toMatch(/console\.|logger/);
+  });
+});
+
+describe("14. uma chamada ao modelo por lote (reserva no Praxis, antes da chamada)", () => {
+  const M_NEW = "40000000-0000-4000-8000-000000000010";
+  const M_NEW_TRUNC = "40000000-0000-4000-8000-000000000011";
+  const LONG = "Enviei tudo, mas ".repeat(100).slice(0, 1500);
+  const withMsgs = (...extra: object[]) => context({ messages: [...context().messages, ...(extra as never[])] });
+  const newClient = { message_id: M_NEW, author: "client", content_kind: "text", text: "Mandei mais um documento agora", text_truncated: false, eligible_attendance: true, eligible_case: true };
+  const newTrunc = { message_id: M_NEW_TRUNC, author: "client", content_kind: "text", text: LONG, text_truncated: true, eligible_attendance: true, eligible_case: true };
+  const answer = (ctx: ExtractionContext = context()) =>
+    out([{ track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] }], ctx);
+  const runWith = (c: ReturnType<typeof client>, m: StatusExtractionModel, env = ON) =>
+    runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env, model: m });
+
+  it("a reserva leva a mensagem mais recente que pode servir de evidência, a contagem e a referência do extrator", async () => {
+    const c = client();
+    await runWith(c, model(answer()));
+    expect(c.rpc).toHaveBeenCalledWith("claim_status_extraction_batch", {
+      p_workspace_id: WS, p_conversation_id: CONV, p_latest_message_id: M_EVIL, p_candidate_count: 4, p_extractor_ref: REF,
+    });
+    // O chatbot (outro) e a mensagem antiga (inelegível) não contam.
+    expect(buildExtractionPrompt(context()).candidates).toEqual([M_OFF, M_CLI, M_ARQ, M_EVIL]);
+  });
+
+  it("o mesmo lote duas vezes seguidas: uma chamada; a segunda para antes (same_batch)", async () => {
+    const guard = memoryGuard();
+    const m = model(answer());
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "dry_run", batch: { claim: "claimed", finishRecorded: true } });
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "batch_already_analyzed", batchState: "completed", batch: { claim: "same_batch" } });
+    expect(m.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("dois jobs concorrentes do mesmo lote: uma chamada", async () => {
+    const guard = memoryGuard();
+    const m = model(answer());
+    const [a, b] = await Promise.all([runWith(client(context(), null, guard), m), runWith(client(context(), null, guard), m)]);
+    expect([a.status, b.status].sort()).toEqual(["batch_already_analyzed", "dry_run"]);
+    expect(m.complete).toHaveBeenCalledTimes(1);
+    expect(guard.batches).toHaveLength(1);
+  });
+
+  it("reentrega de mensagem já absorvida (o contexto lido ainda é o mesmo, ou um mais antigo): nenhuma chamada nova", async () => {
+    const guard = memoryGuard();
+    const m = model(answer());
+    await runWith(client(context(), null, guard), m);
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ batch: { claim: "same_batch" } });
+    // Um lote mais antigo que o já reservado (a mais recente sumiu do contexto) também não chama.
+    const older = context({ messages: context().messages.filter((x) => x.message_id !== M_EVIL) });
+    expect(await runWith(client(older, null, guard), m)).toMatchObject({ status: "batch_already_analyzed", batch: { claim: "newer_batch" } });
+    expect(m.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("mensagem nova que pode servir de evidência: nova análise; mensagem nova que não pode (cortada): nenhuma", async () => {
+    const guard = memoryGuard();
+    const m = model(answer());
+    await runWith(client(context(), null, guard), m);
+    expect(await runWith(client(withMsgs(newTrunc), null, guard), m)).toMatchObject({ status: "batch_already_analyzed", batch: { claim: "same_batch" } });
+    expect(m.complete).toHaveBeenCalledTimes(1);
+    const r = await runWith(client(withMsgs(newTrunc, newClient), null, guard), model(answer(withMsgs(newTrunc, newClient))));
+    expect(r).toMatchObject({ status: "dry_run", batch: { claim: "claimed", latestMessageId: M_NEW } });
+  });
+
+  it("sem modelo, sem evidência possível ou com o extrator desligado: nenhuma reserva", async () => {
+    const c = client();
+    expect(await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON, model: null })).toEqual({ status: "no_model" });
+    expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(["get_status_automation_context"]);
+  });
+
+  it("falha ao reservar (banco fora do ar ou resposta inesperada): guard_error e zero chamadas", async () => {
+    for (const [reply, code] of [
+      [{ data: null, error: { message: "connection refused" } }, "guard_unavailable"],
+      [{ data: { claimed: true, batch_id: "x" }, error: null }, "guard_invalid_response"],
+      [{ data: { claimed: true, batch_id: M_CLI, texto: "Enviei" }, error: null }, "guard_invalid_response"],
+    ] as const) {
+      const c = client();
+      const original = c.rpc.getMockImplementation()!;
+      c.rpc.mockImplementation(async (fn: string, args?: Record<string, unknown>) => (fn === "claim_status_extraction_batch" ? reply : original(fn, args)) as never);
+      const m = model(answer());
+      expect(await runWith(c, m)).toEqual({ status: "guard_error", code });
+      expect(m.complete).not.toHaveBeenCalled();
+    }
+  });
+
+  it("falha comprovadamente antes do processamento (not_sent): o lote é liberado e a próxima execução chama de novo", async () => {
+    const guard = memoryGuard();
+    const failing = model(async () => {
+      throw new ExtractionModelNotSentError();
+    });
+    expect(await runWith(client(context(), null, guard), failing)).toMatchObject({ status: "model_not_sent", batch: { finishRecorded: true } });
+    expect(guard.batches[0]!.state).toBe("released");
+    const ok = model(answer());
+    expect(await runWith(client(context(), null, guard), ok)).toMatchObject({ status: "dry_run" });
+    expect(failing.complete).toHaveBeenCalledTimes(1);
+    expect(ok.complete).toHaveBeenCalledTimes(1);
+    expect(guard.batches[0]!.claims).toBe(2);
+  });
+
+  it("resultado incerto (tempo esgotado, rede): o lote fica incerto e NÃO é chamado de novo; só um lote novo chama", async () => {
+    const guard = memoryGuard();
+    const m = model(async () => {
+      throw new Error("timeout");
+    });
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "model_error", batch: { finishRecorded: true } });
+    expect(guard.batches[0]!.state).toBe("uncertain");
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "batch_already_analyzed", batchState: "uncertain" });
+    expect(m.complete).toHaveBeenCalledTimes(1);
+    const fresh = model(answer(withMsgs(newClient)));
+    expect(await runWith(client(withMsgs(newClient), null, guard), fresh)).toMatchObject({ status: "dry_run" });
+  });
+
+  it("resposta fora do formato também conta como chamada feita (invalid_output): sem nova chamada", async () => {
+    const guard = memoryGuard();
+    const m = model("não é JSON");
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "invalid_model_output", reason: "not_json" });
+    expect(guard.batches[0]!.state).toBe("completed");
+    await runWith(client(context(), null, guard), m);
+    expect(m.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("falha ao registrar o fim: o resultado sai e a reserva continua valendo (conservador: sem nova chamada)", async () => {
+    const guard = memoryGuard();
+    const c = client(context(), null, guard);
+    const original = c.rpc.getMockImplementation()!;
+    c.rpc.mockImplementation(async (fn: string, args?: Record<string, unknown>) =>
+      (fn === "finish_status_extraction_batch" ? { data: null, error: { message: "timeout" } } : original(fn, args)) as never,
+    );
+    const m = model(answer());
+    expect(await runWith(c, m)).toMatchObject({ status: "dry_run", batch: { claim: "claimed", finishRecorded: false } });
+    expect(await runWith(client(context(), null, guard), m)).toMatchObject({ status: "batch_already_analyzed", batchState: "claimed" });
+    expect(m.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("job: a mesma mensagem entregue duas vezes e dois jobs ao mesmo tempo fazem uma chamada", async () => {
+    const guard = memoryGuard();
+    const m = model(answer());
+    const deps = () => ({ client: client(context(), null, guard), env: ON, model: m });
+    const step = () => ({ run: vi.fn(async (_id: string, fn: () => Promise<unknown>) => fn()) });
+    const ev = statusExtractionRequestedEvent({ workspaceId: WS, conversationId: CONV, messageId: M_CLI });
+    const results = await Promise.all([
+      handleStatusExtractionRequested({ event: ev, step: step() }, deps),
+      handleStatusExtractionRequested({ event: ev, step: step() }, deps),
+    ]);
+    const again = await handleStatusExtractionRequested({ event: ev, step: step() }, deps);
+    expect(m.complete).toHaveBeenCalledTimes(1);
+    expect([...results, again].map((r) => (r as { model_call: string }).model_call).sort()).toEqual(["answered", "none", "none"]);
+  });
+
+  it("job: falha antes da chamada pede nova tentativa ao Inngest com um código fixo; resultado incerto não", async () => {
+    const step = () => ({ run: vi.fn(async (_id: string, fn: () => Promise<unknown>) => fn()) });
+    const ev = statusExtractionRequestedEvent({ workspaceId: WS, conversationId: CONV, messageId: M_CLI });
+    const notSent = model(async () => {
+      throw new ExtractionModelNotSentError();
+    });
+    await expect(handleStatusExtractionRequested({ event: ev, step: step() }, () => ({ client: client(), env: ON, model: notSent }))).rejects.toThrow(
+      new StatusExtractionRetryableError("model_not_sent"),
+    );
+    const broken = client();
+    const original = broken.rpc.getMockImplementation()!;
+    broken.rpc.mockImplementation(async (fn: string, args?: Record<string, unknown>) =>
+      (fn === "claim_status_extraction_batch" ? { data: null, error: { message: "Enviei os documentos" } } : original(fn, args)) as never,
+    );
+    const err = await handleStatusExtractionRequested({ event: ev, step: step() }, () => ({ client: broken, env: ON, model: model(answer()) })).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(StatusExtractionRetryableError);
+    expect((err as Error).message).toBe("status_extraction_retry:guard_unavailable");
+    const uncertain = model(async () => {
+      throw new Error("timeout depois do envio");
+    });
+    expect(await handleStatusExtractionRequested({ event: ev, step: step() }, () => ({ client: client(), env: ON, model: uncertain }))).toMatchObject({
+      status: "model_error",
+      model_call: "uncertain",
+    });
+  });
+});
+
+describe("15. resultado guardado pelo Inngest: só campos controlados pelo CRM", () => {
+  const FRAGMENT = "Oi doutor, segue meu RG ok";
+  const LONG_FRAGMENT = "Oi doutor, aqui é a Maria. Já mandei o RG e o comprovante, falta só a certidão de casamento que fica pronta semana que vem. ".repeat(3);
+  const attOk = { track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] };
+  const caseWith = (to: string) => ({ track: "case_progress", change: "set_status", to_status: to, step_id: null, evidence: [fact(M_ARQ)] });
+  const run = (raw: string) => runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON, model: model(raw) });
+
+  it.each([
+    ["curto", FRAGMENT],
+    ["longo", LONG_FRAGMENT],
+  ])("trecho de conversa (%s) em to_status: a proposta é recusada, o trecho fica fora do resultado guardado e a outra trilha segue", async (_l, text) => {
+    const r = await run(out([caseWith(text), attOk]));
+    expect(r).toMatchObject({ status: "dry_run" });
+    const persisted = toPersistedExtractionResult(r);
+    expect(persisted.status).toBe("dry_run");
+    expect(persisted.proposals.map((p) => [p.track, p.to_status, p.outcome, p.reason])).toEqual([
+      ["case_progress", null, "rejected", "not_in_catalog"],
+      ["attendance", "aguardando_escritorio", "selected", "only_proposal"],
+    ]);
+    expect(persisted.forwarded).toBe(1);
+    const json = JSON.stringify(persisted);
+    expect(json).not.toContain(text.slice(0, 10));
+    expect(json).not.toContain("Maria");
+    // Também fora do resultado interno (relatório de observação).
+    expect(JSON.stringify((r as { report: unknown }).report)).not.toContain(text.slice(0, 10));
+  });
+
+  it("status de OUTRA trilha também não passa (catálogo por trilha)", async () => {
+    const r = await run(out([{ ...attOk, to_status: "documentos_recebidos" }]));
+    const persisted = toPersistedExtractionResult(r);
+    expect(persisted.proposals[0]).toMatchObject({ to_status: null, outcome: "rejected", reason: "not_in_catalog" });
+    expect(catalogStatus("attendance", "documentos_recebidos")).toBeNull();
+    expect(catalogStatus("case_progress", "documentos_recebidos")).toBe("documentos_recebidos");
+    expect(catalogStatus("case_progress", "__proto__")).toBeNull();
+    expect(catalogStatus("case_progress", "constructor")).toBeNull();
+  });
+
+  it("job: o que o passo devolve (e o Inngest guarda) não tem o trecho; a proposta válida da outra trilha segue", async () => {
+    const step = { run: vi.fn(async (_id: string, fn: () => Promise<unknown>) => fn()) };
+    const result = await handleStatusExtractionRequested(
+      { event: statusExtractionRequestedEvent({ workspaceId: WS, conversationId: CONV, messageId: M_ARQ }), step },
+      () => ({ client: client(), env: ON_APPLY, model: model(out([caseWith(FRAGMENT), attOk])) }),
+    );
+    expect(JSON.stringify(result)).not.toContain(FRAGMENT.slice(0, 10));
+    expect(result).toMatchObject({ status: "dry_run", forwarded: 1, results: [] });
+    expect(persistedExtractionResultSchema.safeParse(result).success).toBe(true);
+  });
+
+  it("o esquema do resultado guardado recusa qualquer campo ou valor fora do controle do CRM", () => {
+    const base = toPersistedExtractionResult({ status: "no_eligible_messages" });
+    expect(base).toEqual({ status: "no_eligible_messages", code: null, model_call: "none", batch: null, proposals: [], forwarded: 0, results: [] });
+    const entry = {
+      index: 0, track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_ref: null, step_id: null,
+      evidence: [{ message_ref: "m1", message_id: M_CLI, statement: "fact" }], outcome: "selected", reason: "only_proposal", idempotency_key: null,
+    };
+    const ok = { ...base, status: "dry_run", model_call: "answered", proposals: [entry] };
+    expect(persistedExtractionResultSchema.safeParse(ok).success).toBe(true);
+    for (const bad of [
+      { ...ok, proposals: [{ ...entry, to_status: FRAGMENT }] },
+      { ...ok, proposals: [{ ...entry, reason: "Enviei o RG" }] },
+      { ...ok, proposals: [{ ...entry, step_ref: "Etapa da Maria" }] },
+      { ...ok, proposals: [{ ...entry, evidence: [{ message_ref: "m1", message_id: M_CLI, statement: "fact", text: FRAGMENT }] }] },
+      { ...ok, proposals: [{ ...entry, texto: FRAGMENT }] },
+      { ...ok, code: "Oi doutor" },
+      { ...ok, extra: 1 },
+    ]) {
+      expect(persistedExtractionResultSchema.safeParse(bad).success).toBe(false);
+    }
+  });
+
+  it("um resultado interno que fugisse do formato vira report_rejected (nada dele é guardado)", () => {
+    const forged = {
+      status: "dry_run", proposals: [], rejected: [], results: [],
+      batch: { batchId: "70000000-0000-4000-8000-000000000001", latestMessageId: M_CLI, candidateCount: 1, claim: "claimed", finishRecorded: true },
+      report: [{ index: 0, track: "attendance", change: "set_status", to_status: FRAGMENT, step_ref: null, step_id: null, evidence: [], outcome: "rejected", reason: "not_in_catalog", idempotency_key: null }],
+    } as unknown as Parameters<typeof toPersistedExtractionResult>[0];
+    const persisted = toPersistedExtractionResult(forged);
+    expect(persisted).toEqual({ status: "report_rejected", code: null, model_call: "answered", batch: null, proposals: [], forwarded: 0, results: [] });
+    expect(JSON.stringify(persisted)).not.toContain(FRAGMENT.slice(0, 10));
+  });
+
+  it("aplicação ligada (fora do job): o resultado guardado traz só códigos e ids do aplicador", async () => {
+    const r = await runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out([caseWith(FRAGMENT), attOk])) });
+    const persisted = toPersistedExtractionResult(r);
+    expect(persisted).toMatchObject({ status: "applied", forwarded: 1, results: [{ ok: true, outcome: "refused", reason: "version_stale", replayed: false }] });
+    expect(JSON.stringify(persisted)).not.toContain(FRAGMENT.slice(0, 10));
+  });
+});
+
+describe("16. evidência possível antes de chamar o modelo", () => {
+  const LONG = "Enviei os documentos, na verdade ainda não ".repeat(40).slice(0, 1500);
+  const msg = (id: string, over: Partial<ExtractionContext["messages"][number]>) => ({
+    message_id: id, author: "client" as const, content_kind: "text", text: "Mensagem fictícia", text_truncated: false, eligible_attendance: true, eligible_case: true, ...over,
+  });
+  const T1 = "40000000-0000-4000-8000-000000000021";
+  const T2 = "40000000-0000-4000-8000-000000000022";
+  const D1 = "40000000-0000-4000-8000-000000000023";
+  const calls = async (ctx: ExtractionContext) => {
+    const c = client(ctx);
+    const m = model(out([]));
+    const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON, model: m });
+    return { r, model: m.complete.mock.calls.length, rpcs: c.rpc.mock.calls.map((x) => x[0]) };
+  };
+
+  it("lote só de mensagens cortadas (do cliente e do escritório, elegíveis): zero chamadas e nenhuma reserva", async () => {
+    const ctx = context({
+      messages: [msg(T1, { text: LONG, text_truncated: true }), msg(T2, { author: "office", text: LONG, text_truncated: true })],
+    });
+    expect(await calls(ctx)).toEqual({ r: { status: "no_eligible_messages" }, model: 0, rpcs: ["get_status_automation_context"] });
+  });
+
+  it("documento recebido do cliente com text: null pode servir de evidência: há chamada", async () => {
+    const ctx = context({ messages: [msg(T1, { text: LONG, text_truncated: true }), msg(D1, { content_kind: "document", text: null })] });
+    expect(buildExtractionPrompt(ctx).candidates).toEqual([D1]);
+    const res = await calls(ctx);
+    expect(res.model).toBe(1);
+    expect(res.r).toMatchObject({ status: "dry_run", batch: { latestMessageId: D1, candidateCount: 1 } });
+    // E o validador aceita esse documento como evidência de documentos_recebidos.
+    const d = deriveProposals(ctx, { proposals: [{ track: "case_progress", change: "set_status", to_status: "documentos_recebidos", step_id: null, evidence: [fact(D1)] }] }, REF);
+    expect(d.proposals).toHaveLength(1);
+  });
+
+  it("documento com text: null também vale sem caso (atendimento aguardando o cliente → aguardando o escritório)", async () => {
+    const ctx = context({ case: null, case_unavailable_reason: "no_case", messages: [msg(D1, { content_kind: "document", text: null, eligible_case: false })] });
+    expect((await calls(ctx)).model).toBe(1);
+  });
+
+  it("nenhuma trilha disponível ou nenhuma mudança possível para aquele autor: zero chamadas", async () => {
+    const office = msg(T1, { author: "office" });
+    const bot = msg(T2, { author: "other" });
+    // Atendimento já aguardando o cliente e sem caso: mensagem do escritório não muda nada.
+    expect((await calls(context({ case: null, case_unavailable_reason: "no_case", messages: [office] }))).model).toBe(0);
+    // Atendimento pausado e caso pausado.
+    expect((await calls(context({ attendance: { status: "aguardando_cliente", version: 4, paused: true }, case: { ...context().case!, paused: true }, messages: [msg(T1, {})] }))).model).toBe(0);
+    // Só mensagem de outro remetente (chatbot).
+    expect((await calls(context({ messages: [bot] }))).model).toBe(0);
+    // Elegível só para o caso, mas sem caso.
+    expect((await calls(context({ case: null, case_unavailable_reason: "ambiguous_case", messages: [msg(T1, { eligible_attendance: false })] }))).model).toBe(0);
+  });
+
+  it("a conferência é exatamente a do validador: uma mensagem passa nela SE E SOMENTE SE alguma proposta do catálogo citando só ela como fato é aceita", () => {
+    const attendanceStatuses = ["nao_informado", "novo", "aguardando_cliente", "aguardando_escritorio", "encerrado"];
+    const caseStatuses = ["nao_informado", "em_analise", "aguardando_cliente", "em_execucao", "aguardando_terceiros", "aguardando_documentos", "documentos_recebidos"];
+    const plans = [
+      null,
+      { current_step_id: S1, steps: [{ step_id: S1, position: 1, name: "A", completed: false }, { step_id: S2, position: 2, name: "B", completed: false }] },
+      { current_step_id: S1, steps: [{ step_id: S1, position: 1, name: "A", completed: false }, { step_id: S2, position: 2, name: "B", completed: true }] },
+    ];
+    const cases: ExtractionContext["case"][] = [null];
+    for (const status of caseStatuses) for (const paused of [false, true]) for (const plan of plans) cases.push({ opportunity_id: OPP, status, version: 1, paused, plan });
+    const messages: ExtractionContext["messages"] = [];
+    let n = 0;
+    for (const author of ["client", "office", "other"] as const)
+      for (const content_kind of ["text", "document", "image", "audio"])
+        for (const text_truncated of [false, true])
+          for (const eligible_attendance of [false, true])
+            for (const eligible_case of [false, true]) {
+              messages.push({
+                message_id: `40000000-0000-4000-8000-${String(++n).padStart(12, "0")}`,
+                author, content_kind, text: text_truncated ? LONG : "x", text_truncated, eligible_attendance, eligible_case,
+              });
+            }
+    const proposalsFor = (id: string) => [
+      ...["aguardando_escritorio", "aguardando_cliente"].map((to) => ({ track: "attendance" as const, change: "set_status" as const, to_status: to, step_id: null, evidence: [fact(id)] })),
+      ...["aguardando_documentos", "aguardando_cliente", "documentos_recebidos"].map((to) => ({ track: "case_progress" as const, change: "set_status" as const, to_status: to, step_id: null, evidence: [fact(id)] })),
+      ...[S1, S2].map((s) => ({ track: "case_progress" as const, change: "set_current_step" as const, to_status: null, step_id: s, evidence: [fact(id)] })),
+    ];
+    let checked = 0;
+    let positives = 0;
+    for (const status of attendanceStatuses)
+      for (const paused of [false, true])
+        for (const c of cases)
+          for (const m of messages) {
+            const ctx: ExtractionContext = { ...context(), attendance: { status, version: 1, paused }, case: c, case_unavailable_reason: c ? null : "no_case", messages: [m] };
+            const potential = potentialEvidence(ctx, ctx.messages).length === 1;
+            const accepted = proposalsFor(m.message_id).some((p) => deriveProposals(ctx, { proposals: [p] }, REF).proposals.length === 1);
+            if (potential !== accepted) throw new Error(`divergência: ${JSON.stringify({ status, paused, c, m })}`);
+            checked++;
+            if (potential) positives++;
+          }
+    expect(checked).toBe(5 * 2 * cases.length * messages.length);
+    expect(positives).toBeGreaterThan(0);
+    expect(positives).toBeLessThan(checked);
   });
 });

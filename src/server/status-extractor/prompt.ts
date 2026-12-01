@@ -1,5 +1,6 @@
 import type { ExtractionContext } from "@/server/status-extractor/context";
-import { buildExtractionPayload, hasCitableMessage, type PayloadRefs } from "@/server/status-extractor/payload";
+import { potentialEvidence } from "@/server/status-extractor/output";
+import { buildExtractionPayload, type PayloadRefs } from "@/server/status-extractor/payload";
 
 /**
  * Instruções do extrator (docs/decisoes/conversas-extrator.md). O texto das mensagens NUNCA entra nas instruções:
@@ -45,15 +46,29 @@ FORMATO: responda SOMENTE com um objeto JSON, sem texto antes ou depois:
 {"proposals":[{"track":"attendance"|"case_progress","change":"set_status"|"set_current_step","to_status":string|null,"step_ref":string|null,"evidence":[{"message_ref":string,"statement":"fact"|"request"|"hypothesis"|"negation"|"quotation"}]}]}
 No máximo 5 propostas e 20 evidências por proposta. Nenhum outro campo.`;
 
-export type ExtractionPrompt = { system: string; user: string; promptVersion: string; refs: PayloadRefs; citable: boolean };
+export type ExtractionPrompt = {
+  system: string;
+  user: string;
+  promptVersion: string;
+  refs: PayloadRefs;
+  /**
+   * Ids (ordem do contexto) das mensagens DO CONTEÚDO ENVIADO que o validador aceitaria como evidência numa trilha
+   * disponível (`potentialEvidence`). Vazio → nenhuma chamada. A última define o lote (reserva antes da chamada).
+   */
+  candidates: string[];
+  citable: boolean;
+};
 
 export function buildExtractionPrompt(context: ExtractionContext): ExtractionPrompt {
   const { payload, refs } = buildExtractionPayload(context);
+  const sent = new Set(refs.messages.values());
+  const candidates = potentialEvidence(context, context.messages.filter((m) => sent.has(m.message_id))).map((m) => m.message_id);
   return {
     system: EXTRACTOR_SYSTEM_PROMPT,
     user: JSON.stringify(payload),
     promptVersion: EXTRACTOR_PROMPT_VERSION,
     refs,
-    citable: hasCitableMessage(payload),
+    candidates,
+    citable: candidates.length > 0,
   };
 }

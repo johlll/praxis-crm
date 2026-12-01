@@ -1,13 +1,15 @@
 # Conversas + IA — extrator de propostas de status
 
-Migrations: `20261130120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador) e
-`20261130130000_conversas_extrator_contexto.sql` (leitura do contexto). Ambas aditivas; **só valem depois de
-aplicadas no hospedado**, com autorização. Dependem do aplicador (`20261125120000`, #365) e do horário de origem
+Migrations: `20261130120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador),
+`20261130130000_conversas_extrator_contexto.sql` (leitura do contexto) e `20261201120000_conversas_extrator_lote.sql`
+(reserva do lote antes da chamada ao modelo). Todas aditivas; **só valem depois de aplicadas no hospedado**, com
+autorização. Dependem do aplicador (`20261125120000`, #365) e do horário de origem
 (`20261124120000`, #358), já publicados.
 
 Esta etapa entrega o **extrator preparado e desligado**: lê o contexto autorizado de uma conversa, monta o conteúdo
-enviado ao modelo (minimizado, com identificadores diretos mascarados e referências temporárias), chama um modelo
-(interface) e transforma a resposta em propostas estritas para o aplicador. Também propõe o **job interno** que
+enviado ao modelo (minimizado, com identificadores diretos mascarados e referências temporárias), confere se há ao
+menos uma mensagem que poderia servir de evidência, **reserva o lote no banco** (uma chamada por lote), chama um
+modelo (interface) e transforma a resposta em propostas estritas para o aplicador. Também propõe o **job interno** que
 dispararia o processamento e o **modo de observação**. **Não há** provedor contratado, credencial, chamada paga, rota
 registrada, publicador de evento ligado nem ativação em ambiente hospedado.
 
@@ -86,7 +88,7 @@ qualquer chamada (`buildExtractionPayload`):
 
 | Entra | Como |
 | --- | --- |
-| mensagens recentes necessárias | as citáveis (elegíveis no tempo para alguma trilha) dentro das últimas 20, mais no máximo 3 imediatamente anteriores só como contexto; sem nenhuma citável, o modelo **não é chamado** (`no_eligible_messages`) |
+| mensagens recentes necessárias | as citáveis (elegíveis no tempo para alguma trilha) dentro das últimas 20, mais no máximo 3 imediatamente anteriores só como contexto; sem nenhuma que o validador aceitaria como evidência, o modelo **não é chamado** (`no_eligible_messages`, ver "Evidência possível antes da chamada") |
 | autor | genérico: `client`, `office`, `other` (calculado pelo banco) |
 | tipo de conteúdo | `text`, `image`, `document`, `video`, `audio`; o resto vira `other` |
 | texto | **só de mensagem de texto**, com identificadores diretos mascarados; texto cortado perde o último pedaço (pode ser um identificador partido) |
@@ -167,7 +169,9 @@ concluída (fora). Os ids `40000000-…` e `50000000-…` ficaram no CRM.
 ### Resposta do modelo → propostas
 
 - Esquema **estrito**: só `{"proposals":[{track, change, to_status, step_ref, evidence:[{message_ref, statement}]}]}`
-  (referências `m1`…`m99` e `e1`…`e99`; um id do banco no lugar invalida a resposta),
+  (referências `m1`…`m99` e `e1`…`e99`; um id do banco no lugar invalida a resposta; `to_status` aceita texto até um
+  limite técnico só para que um valor fora do catálogo recuse **apenas aquela proposta**, com `not_in_catalog`, sem
+  derrubar as outras — o valor nunca é repetido no relatório nem no resultado guardado),
   até 5 propostas e 20 evidências; campo extra, tipo errado, texto fora do JSON ou JSON quebrado = resposta
   inválida, nenhuma proposta (um único bloco ```json é aceito). Horário, remetente, permissão, caso, versão ou
   chave na resposta invalidam a resposta inteira.
@@ -216,15 +220,96 @@ Sem `STATUS_EXTRACTOR_APPLY_ENABLED` (ou com `observeOnly`), o resultado é `dry
 aplicador. Ele traz as propostas selecionadas (com caso, versão esperada e chave, como iriam ao aplicador), as
 recusas e um `report` com uma linha por proposta do modelo, na ordem da resposta:
 
-- trilha, mudança, status ou etapa (referência temporária e id resolvido), evidências (referência, id resolvido, ou
-  nulo se a referência não existe, e a classificação);
+- trilha e mudança (do esquema); status **só se for do catálogo daquela trilha** (`catalogStatus`; qualquer outro
+  texto vira nulo); etapa e evidências pela referência temporária **só se ela existe no conteúdo enviado** (senão
+  nula), com o id resolvido pelo CRM e a classificação;
 - `outcome`: `selected` ou `rejected`;
 - `reason`: por que foi escolhida — `only_proposal` (única válida para o alvo), `most_recent_evidence` (entre
   equivalentes, a apoiada na mensagem mais recente), `smaller_evidence_list` (empate: a menor lista de evidências) —
   ou o código da recusa;
 - `idempotency_key`: a chave que seria enviada (só nas escolhidas).
 
-O resultado não leva texto de mensagem: só ids, referências, códigos e contagens.
+O resultado não leva texto de mensagem nem texto livre do modelo: só ids, referências conferidas, status do
+catálogo, códigos e contagens.
+
+### Evidência possível antes da chamada
+
+Antes de chamar o modelo, o CRM confere se existe **ao menos uma mensagem do conteúdo enviado que o validador
+aceitaria como evidência** numa trilha disponível (`potentialEvidence` em `output.ts`, as mesmas regras do validador
+`deriveProposals`, sem a classificação do modelo, que só existe depois da chamada):
+
+- trilha disponível: atendimento sem pausa; caso presente (inequívoco e ganho) e sem pausa;
+- mensagem elegível no tempo para aquela trilha e **texto não cortado**;
+- tipo de evidência aceito por alguma mudança possível **a partir do status atual** (no roteiro, só se houver etapa
+  pendente posterior à atual, com autor cliente ou escritório).
+
+Sem nenhuma, o resultado é `no_eligible_messages`: **zero chamadas** e nenhuma reserva. Um lote só de mensagens
+cortadas não chama. Um **documento recebido do cliente**, registrado no CRM com `text: null`, conta: sustenta
+`documentos_recebidos` (andamento aguardando documentos) e `aguardando_escritorio` (atendimento aguardando o cliente).
+Um teste percorre todas as combinações de estado das trilhas, pausa, roteiro, autor, tipo, corte e elegibilidade e
+confere que a mensagem passa nessa conferência **se e somente se** alguma proposta do catálogo citando só ela como fato
+é aceita pelo validador (41.280 combinações).
+
+### Uma chamada por lote (reserva no Praxis, antes da chamada)
+
+A proteção contra chamadas repetidas fica **no Praxis**, antes da chamada, sem depender da deduplicação do Inngest
+(que não vale para funções com agrupamento). Migration `20261201120000_conversas_extrator_lote.sql`, módulo
+`guard.ts`.
+
+**Lote** = a conversa + a **mensagem mais recente que pode servir de evidência** (a última da conferência acima).
+Antes de chamar, o extrator reserva o lote (`claim_status_extraction_batch`, só `service_role`); só quem consegue a
+reserva chama o modelo.
+
+| Situação | O que acontece |
+| --- | --- |
+| dois jobs ao mesmo tempo, mesmo lote | uma trava consultiva por conversa os enfileira; o segundo vê a reserva do primeiro (`same_batch`) e **não chama** |
+| reentrega de mensagem já absorvida pelo agrupamento | o contexto atual tem o mesmo lote (`same_batch`) ou um mais novo já reservado (`newer_batch`): **não chama** |
+| mensagem nova que pode servir de evidência | lote mais recente que todos os reservados: **nova análise** |
+| mensagem nova que não pode servir de evidência (cortada, de outro remetente, sem mudança possível) | o lote continua o mesmo: **não chama** |
+| lote igual ou mais antigo que um reservado (por exemplo, a mais recente deixou de ser elegível) | **não chama** |
+
+**Falhas antes da chamada.** Sem reserva, sem chamada: banco fora do ar ou resposta inesperada ao reservar →
+`guard_error`, nada é chamado. Falha **comprovadamente** anterior ao processamento pelo provedor (o pedido não saiu,
+ou foi recusado sem processar: credencial, limite de taxa), que só um adaptador pode afirmar
+(`ExtractionModelNotSentError`) → a reserva é **liberada** (`not_sent`) e o mesmo lote pode ser reservado de novo. No
+job, essas falhas (e o contexto indisponível) lançam um erro de **código fixo** (`status_extraction_retry:<código>`,
+sem texto) para o Inngest tentar de novo, até `retries`.
+
+**Resultados incertos depois da chamada.** Tempo esgotado, queda no meio ou resposta perdida → `call_failed`, estado
+`uncertain`: o provedor pode ter processado (e cobrado), então **o mesmo lote não é chamado de novo** automaticamente;
+uma mensagem nova que possa servir de evidência abre um lote novo, que inclui as anteriores. Resposta fora do formato
+(`invalid_output`) conta como chamada feita. Se o processo cair entre a reserva e o registro do fim, a reserva fica
+`claimed`, que também conta como analisado (conservador). O adaptador do provedor precisa de tempo-limite próprio.
+
+| Estado | Código do fim | Chama de novo o mesmo lote? |
+| --- | --- | --- |
+| `claimed` | (sem fim registrado) | não |
+| `completed` | `answered`, `invalid_output` | não |
+| `uncertain` | `call_failed` | não |
+| `released` | `not_sent` | sim |
+
+**O que a tabela guarda** (`status_extractor_batches`): escritório, conversa, mensagem do lote e o horário dela,
+contagem de candidatas, referência do extrator, estado, código, número de reservas e horários. **Nenhum texto.** RLS
+ligada e forçada, sem acesso direto para ninguém (as funções são `security definer`, só `service_role`). Some em
+cascata com a conversa e com a mensagem; nada novo é gravado para contato anonimizado. É um registro técnico de
+controle, como `status_track_idempotency_keys`, e por isso **não** entra na exportação do titular nesta etapa (ver
+"Lista para depois").
+
+### Resultado guardado (o que o Inngest guarda)
+
+O retorno do passo do job fica salvo no Inngest. Ele é montado por `toPersistedExtractionResult` e conferido por um
+esquema estrito (`persistedExtractionResultSchema`), só com campos controlados pelo CRM:
+
+- `status`, `code` e `model_call` (`none`, `answered`, `invalid_output`, `uncertain`, `not_sent`) de listas fechadas;
+- o lote: ids, contagem, resultado da reserva e se o fim foi registrado;
+- por proposta: trilha e mudança do esquema, `to_status` **só do catálogo** (`aguardando_escritorio`,
+  `aguardando_cliente`, `aguardando_documentos`, `documentos_recebidos`), referências no formato do conteúdo enviado e
+  existentes nele, ids em formato UUID, classificação do esquema, `outcome`, `reason` (código) e a chave;
+- com aplicação ligada (fora do job): só resultado, código e ids do aplicador.
+
+Qualquer valor fora disso descarta o relatório inteiro (`report_rejected`). Teste com resposta simulada que põe um
+trecho fictício de conversa em `to_status` do caso (curto e longo): a proposta é recusada com `not_in_catalog`, o
+trecho fica fora do resultado guardado, e a proposta válida de atendimento segue normalmente.
 
 ### O que o extrator nunca faz
 
@@ -251,37 +336,48 @@ Eventos internos levam só ids e um `id` estável construído pelo módulo publi
      `STATUS_EXTRACTOR_DEBOUNCE_SECONDS` (5 a 90; fora disso, 20), com `timeout` de 3 min (uma conversa muito ativa
      não adia a leitura para sempre). Mensagens próximas da mesma conversa viram **uma** execução, com o último
      evento; outra conversa tem a própria espera;
-   - concorrência 1, `retries` 2 (só falha de infraestrutura), `idempotency: "event.data.messageId"`;
+   - concorrência 1, `retries` 2 (só falhas antes da chamada, com código fixo), `idempotency: "event.data.messageId"`
+     (só reduz execuções; a proteção contra chamada repetida é a reserva do lote);
    - evento validado de forma estrita (nome e os três ids; qualquer campo a mais, como texto → `invalid_event`, sem
      passo e sem banco);
-   - **um** `step.run` que lê o contexto **no banco** no momento da execução (já com todas as mensagens agrupadas) e
-     roda o extrator **sempre em observação** (`observeOnly`): zero chamadas ao aplicador;
-   - o retorno do passo (guardado no Inngest) é o resultado da observação: ids, referências e códigos, **nunca
-     texto**. O módulo não escreve log (nenhum `console`); as dependências (cliente do banco, modelo, ambiente) são
+   - **um** `step.run` que lê o contexto **no banco** no momento da execução (já com todas as mensagens agrupadas),
+     reserva o lote e roda o extrator **sempre em observação** (`observeOnly`): zero chamadas ao aplicador;
+   - o retorno do passo (guardado no Inngest) é o **resultado guardado** (seção acima): só campos controlados pelo
+     CRM, **nunca texto**. O módulo não escreve log (nenhum `console`); as dependências (cliente do banco, modelo, ambiente) são
      injetadas por quem registrar a função.
 3. Ativação (etapa separada): escolher o app (proposta: `praxis-crm-whatsapp`, onde as mensagens são gravadas),
    registrar só com variável própria (`STATUS_EXTRACTOR_JOB_ENABLED`), ligar o publicador no consumidor e conferir o
    consumo do plano.
 
 **Reentrega.** A deduplicação por `id` do evento **não vale** para funções com `debounce` (documentação do Inngest).
-A documentação indica combinar o agrupamento com a `idempotency` da função, e ela foi declarada; mas, no servidor
-local (CLI 1.52.0), a reentrega dos mesmos eventos **gerou nova execução** mesmo assim. Por isso o desenho não
-depende de descartar a reentrega: a execução repetida lê o contexto atual e produz o **mesmo resultado** (mesmas
-propostas, mesmas chaves, mesmo relatório). Em observação nada é gravado; numa aplicação futura, o aplicador
-devolveria a mesma decisão para a mesma chave. Confirmar o comportamento na nuvem faz parte da ativação.
+A `idempotency` da função foi declarada, mas, no servidor local (CLI 1.52.0), a reentrega dos mesmos eventos **gerou
+nova execução** mesmo assim. Por isso a proteção não depende do Inngest: a execução repetida pode acontecer, mas
+**não chama o modelo** — encontra o lote já reservado e termina em `batch_already_analyzed`.
 
-**Validação local** (`tests/unit/conversas-extrator-job-inngest-dev.test.ts`, opcional: só roda com
-`STATUS_EXTRACTOR_INNGEST_DEV_URL` apontando para um servidor local do Inngest; pulado no CI). SDK real, servidor
-`inngest-cli@1.52.0 dev` local, banco falso com contextos fictícios e modelo simulado. Medido em 01/12/2026:
+**Validação local** (`tests/unit/conversas-extrator-job-inngest-dev.test.ts`, opcional; pulado no CI). Servidor
+`inngest-cli@1.52.0 dev` local, SDK real, **reserva real** no Postgres local descartável (migrations do repositório),
+conversas e mensagens sintéticas, contexto fictício e modelo simulado que conta as chamadas. **Duas funções** com o
+mesmo gatilho e a mesma configuração (20 s): dois jobs concorrentes de verdade para cada lote. Medido em 01/12/2026:
 
-| Cenário | Resultado |
-| --- | --- |
-| três mensagens da conversa A, a 1 s uma da outra | **1** execução, com o último evento, 21,3 s depois dele |
-| conversa B no mesmo instante | **1** execução própria, independente da espera de A |
-| reentrega dos mesmos eventos (A e B) | 1 execução a mais por conversa, com resultado **idêntico** ao primeiro |
-| em todas | só leituras de contexto, **zero** chamadas ao aplicador, nenhum texto no retorno |
+| Fase | Execuções | Chamadas ao modelo (A / B / C) |
+| --- | --- | --- |
+| 1. A: três mensagens a 1 s; B: documento do cliente com `text: null` (o modelo põe um trecho de conversa no status do caso); C: só mensagens cortadas | 6 | 1 / 1 / 0 |
+| 2. reentrega dos mesmos eventos (inclusive a primeira de A, já absorvida) | +4 | 1 / 1 / 0 (nenhuma nova) |
+| 3. mensagem nova elegível em A | +2 | 2 / 1 / 0 |
+| 4. mensagem nova cortada em A | +2 | 2 / 1 / 0 (nenhuma nova) |
+| **total** | **14** | **3** |
 
-**Consumo do Inngest** (a conferir na ativação): cada execução de um passo custa 3 execuções faturáveis. A margem do
+Das 14 execuções: 3 chamaram o modelo (`dry_run`), 9 encontraram o lote já reservado (`batch_already_analyzed`) e 2
+não tinham evidência possível (`no_eligible_messages`). No banco, 3 lotes, todos `completed`/`answered`. Em B, a
+proposta do caso com o trecho foi recusada (`not_in_catalog`, status nulo no resultado) e a de atendimento seguiu.
+Nenhum texto no que os passos devolveram, zero chamadas ao aplicador. No commit anterior (`bba8770`, sem a reserva e
+com a conferência antiga, que aceitava mensagem cortada), toda execução deste roteiro chamaria o modelo: 14 chamadas.
+
+A disputa ao mesmo tempo também é provada no banco, sem Inngest, por `scripts/extrator-lote-concurrency-check.sh`
+(passo próprio no CI).
+
+**Consumo do Inngest** (a conferir na ativação): cada execução de um passo custa 3 execuções faturáveis — inclusive
+as que param na reserva (sem custo de modelo). A margem do
 plano Hobby para eventos é de cerca de 21.830 execuções por mês, ou seja, cerca de 7.270 execuções agrupadas por mês
 (~240 por dia), antes de outras funções por evento (A11, WhatsApp). Acima disso, mudar de plano ou aumentar o
 intervalo.
@@ -322,6 +418,12 @@ fictícias e reais anonimizadas, e só então discutir ativação.
 
 ## Testes
 
+- pgTAP `66_conversas_extrator_lote` (40): acesso só do processamento interno, tabela sem acesso direto e sem
+  coluna de texto; mesmo lote uma vez; lote igual ou mais antigo não reserva; mensagem nova reserva; estados do fim
+  só a partir de `claimed`; só o lote liberado volta a ser reservado; outro escritório, mensagem de outra conversa e
+  pedidos malformados recusados; contato anonimizado; cascata com a mensagem.
+- Concorrência real da reserva: `extrator-lote-concurrency-check.sh` (uma segura e outra espera; três juntas;
+  reentrega enquanto o lote mais novo é reservado; lote liberado pedido por duas).
 - pgTAP `65_conversas_extrator_contexto` (41): superfície e portão; outro escritório; ordem, autor, corte e sinal
   de corte (negação depois do corte fora do texto e marcada; exatamente 1.500 caracteres acentuados ou emojis
   inteiros e não marcados; 1.501 cortados e marcados; arquivo sem texto não marcado); elegibilidade por trilha;
@@ -343,9 +445,15 @@ fictícias e reais anonimizadas, e só então discutir ativação.
   observação (motivo da escolha ou da recusa por proposta, zero chamadas ao aplicador mesmo com aplicação ligada,
   nada de texto); job interno (configuração e agrupamento, o SDK real aceita e sincroniza a configuração, evento só
   com ids, evento inválido sem passo nem banco, passo único em observação sem log nem texto, nenhuma rota registra o
-  job e ninguém publica o evento).
-- `conversas-extrator-job-inngest-dev.test.ts` (opcional, servidor local do Inngest): agrupamento, independência
-  entre conversas e reentrega inofensiva, medidos de verdade.
+  job e ninguém publica o evento); uma chamada por lote (mesmo lote repetido, jobs concorrentes, reentrega, lote
+  mais antigo, mensagem nova com e sem evidência possível, falha ao reservar, `not_sent` libera, incerto não repete,
+  resposta inválida conta como chamada, falha ao registrar o fim, nova tentativa do job só antes da chamada);
+  resultado guardado (trecho de conversa em `to_status`, curto e longo, recusado e fora do resultado com a outra
+  trilha seguindo; status de outra trilha; esquema estrito; resultado fora do formato descartado); evidência
+  possível (lote só de cortadas, documento com `text: null`, trilhas indisponíveis, equivalência com o validador em
+  todas as combinações).
+- `conversas-extrator-job-inngest-dev.test.ts` (opcional, servidor local do Inngest e Postgres local): dois jobs
+  concorrentes, reentrega, mensagem nova e lote só de cortadas, contando as chamadas ao modelo.
   `conversas-aplicador-alvo.test.ts`: forma da correção do alvo.
 
 ### Comprovado por fixtures × pendente de YCloud real e de modelo real
@@ -356,7 +464,9 @@ comportamento de um modelo real (nenhum foi chamado).
 
 ## Lista para depois (não bloqueia)
 
-- Ativação do job (app, publicador, variável própria, consumo do plano) e confirmação da reentrega na nuvem.
+- Ativação do job (app, publicador, variável própria, consumo do plano, incluindo as execuções que param na reserva).
+- Prazo de guarda dos lotes (`status_extractor_batches`) e se entram na exportação do titular (hoje: registro técnico,
+  só ids e códigos, fora da exportação, some com a conversa e a mensagem).
 - Portão de leitura do piloto (migration própria).
 - Leitura das decisões e propostas descartadas na interface.
 - Ampliar o catálogo só com critério verificável no banco.

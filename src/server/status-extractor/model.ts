@@ -19,6 +19,20 @@ export interface StatusExtractionModel {
   complete(request: ExtractionModelRequest): Promise<string>;
 }
 
+/**
+ * Falha COMPROVADAMENTE anterior ao processamento pelo provedor: o pedido não saiu (sem credencial, conexão recusada
+ * antes do envio) ou foi recusado sem processar (autenticação, limite de taxa). Só um adaptador pode afirmar isso; com
+ * ela o extrator LIBERA a reserva do lote e o mesmo lote pode ser analisado de novo. Qualquer outra falha (tempo
+ * esgotado, queda no meio, resposta perdida) é resultado INCERTO: o provedor pode ter processado e cobrado, e o mesmo
+ * lote não é chamado de novo automaticamente. O adaptador precisa de tempo-limite próprio (esgotar = incerto).
+ */
+export class ExtractionModelNotSentError extends Error {
+  constructor() {
+    super("model_not_sent");
+    this.name = "ExtractionModelNotSentError";
+  }
+}
+
 export type ExtractionModelEnv = Readonly<Record<string, string | undefined>>;
 
 /** Nenhum provedor implementado: sempre nulo até a decisão ser tomada. */

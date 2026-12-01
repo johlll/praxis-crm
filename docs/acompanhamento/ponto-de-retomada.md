@@ -1,7 +1,7 @@
 # Praxis — ponto de retomada
 
-Atualizado em 01/12/2026 (horário de Brasília), na branch `feat/conversas-extrator` (#366: conteúdo enviado ao
-modelo, disparo proposto e modo de observação do extrator — pendências 3 e 4).
+Atualizado em 01/12/2026 (horário de Brasília), na branch `feat/conversas-extrator` (#366: uma chamada ao modelo por
+lote, resultado guardado só com campos do CRM e evidência possível antes da chamada).
 
 Registro de onde cada frente parou. **Não é consulta em tempo real**: antes de qualquer ação externa, reconferir a
 `main`, os HEADs das PRs, o histórico de migrations do banco hospedado e as travas. Ao retomar uma frente pausada,
@@ -160,7 +160,9 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 - **Não mesclada.** Migrations **não aplicadas** no hospedado, renumeradas em 30/11 para depois da última
   publicada (`20261128120000`), na mesma ordem: `20261130120000_conversas_aplicador_alvo_estavel.sql` e
   `20261130130000_conversas_extrator_contexto.sql` (antes `20261126120000` e `20261126130000`). O teste de banco do
-  extrator passou a `65_conversas_extrator_contexto`. Não modificar migrations já publicadas; se outra migration
+  extrator passou a `65_conversas_extrator_contexto`. Em 01/12 entrou a terceira, `20261201120000_conversas_extrator_lote.sql`
+  (reserva do lote; pgTAP `66_conversas_extrator_lote` e `scripts/extrator-lote-concurrency-check.sh`), também não
+  aplicada. Não modificar migrations já publicadas; se outra migration
   for publicada antes destas, renumerar de novo.
 - Entrega: correção do alvo do aplicador (o caso podia mudar enquanto ele esperava a trava; reproduzido por dois
   caminhos reais locais e coberto por regressão); leitura de contexto restrita; instruções e esquema estritos;
@@ -168,8 +170,10 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
   `STATUS_EXTRACTOR_APPLY_ENABLED`). Só respostas SIMULADAS; nenhum provedor implementado ou chamado. Em 01/12: o
   conteúdo enviado ao modelo é montado no CRM (minimizado, identificadores diretos mascarados, referências
   temporárias, anexos fora), o modo de observação explica cada escolha ou recusa, e o job interno está **proposto e
-  testado, mas não registrado em nenhuma rota e sem publicador**. **A correção do alvo ainda não está no
-  hospedado.**
+  testado, mas não registrado em nenhuma rota e sem publicador**. Ainda em 01/12, antes de conectar um provedor:
+  **uma chamada ao modelo por lote** (reserva no banco antes da chamada), **resultado guardado pelo Inngest só com
+  campos controlados pelo CRM** e **conferência de evidência possível** antes da chamada (ver "Três pontos fechados
+  antes do provedor"). **A correção do alvo ainda não está no hospedado.**
 
 ### Pendências da revisão, antes de conectar um modelo
 
@@ -203,6 +207,26 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
    inteiro é descartado (`conflicting_proposals`) e o CRM fica como está; outra trilha segue. A mesma seleção vale
    na simulação e antes da aplicação.
 
+### Três pontos fechados antes do provedor (01/12, falta revisão)
+
+1. **Uma chamada por lote.** Lote = conversa + a mensagem mais recente que pode servir de evidência. O extrator
+   reserva o lote no banco (`claim_status_extraction_batch`, trava por conversa) antes de chamar; sem reserva, sem
+   chamada. Dois jobs concorrentes, reentrega de mensagem já absorvida ou lote mais antigo → não chamam; mensagem nova
+   que pode servir de evidência → nova análise. Falha ao reservar → nada é chamado; falha comprovadamente antes do
+   processamento pelo provedor → lote liberado e nova tentativa do Inngest com código fixo; resultado incerto depois
+   da chamada (tempo esgotado, rede) → o mesmo lote **não** é chamado de novo. Tabela `status_extractor_batches` só
+   com ids e códigos, sem acesso direto, fora da exportação do titular (prazo de guarda a decidir).
+2. **Resultado guardado.** O que o passo devolve (e o Inngest guarda) passa por um esquema estrito: status só do
+   catálogo, referências conferidas, ids e códigos. Testado com um trecho fictício de conversa em `to_status`: a
+   proposta é recusada, o trecho fica fora, a proposta válida da outra trilha segue.
+3. **Evidência possível.** Sem nenhuma mensagem que o validador aceitaria como evidência numa trilha disponível, zero
+   chamadas (lote só de mensagens cortadas não chama); documento recebido com `text: null` continua valendo. A
+   conferência coincide com o validador em todas as 41.280 combinações testadas.
+
+Medido com o Inngest local, dois jobs concorrentes e a reserva real no Postgres local: 14 execuções, **3 chamadas ao
+modelo** (1 por lote: A, B e a mensagem nova de A); a reentrega gerou 4 execuções e **nenhuma** chamada; o lote só de
+mensagens cortadas, nenhuma. Sem a reserva, o mesmo roteiro faria 14 chamadas.
+
 ### Autorização registrada para quando a frente for retomada (NÃO é ordem para executar agora)
 
 - OpenAI, mesma conta/organização da Vitória, modelo de avaliação inicial `gpt-6-luna`, **até US$ 2 no total**, só
@@ -217,16 +241,17 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 ### Como retomar, quando houver ordem
 
 1. Reconferir #366, `main`, histórico de migrations e travas.
-2. Revisar as pendências 3, 4 e 5 (conteúdo enviado, disparo proposto e seleção por alvo; todas com regressão).
+2. Revisar as pendências 3, 4 e 5 e os três pontos de 01/12 (lote, resultado guardado, evidência possível); todos
+   com regressão.
 3. Adaptador para `gpt-6-luna` (conforme disponibilidade na conta): credencial exclusiva, resposta estruturada,
    sem ferramentas ou navegação, com limites de entrada, saída, tempo e custo.
 4. Testar com conversas fictícias e aplicação desligada, dentro dos US$ 2.
 5. Ativar o job proposto (etapa separada, com ordem): app, publicador depois da gravação da mensagem, variável
-   própria, consumo do plano do Inngest e confirmação, na nuvem, do comportamento da reentrega com agrupamento.
+   própria e consumo do plano do Inngest (inclusive as execuções que param na reserva do lote).
 6. Piloto hospedado em observação: migration do portão de leitura separado do aplicador, com autorização.
-6. Guardar só metadados mínimos de custo e resultado; não registrar conversas em log. `store: false` não é
+7. Guardar só metadados mínimos de custo e resultado; não registrar conversas em log. `store: false` não é
    retenção zero. Conferir contrato, retenção, região e aprovação do responsável antes de dados reais.
-7. Só então discutir publicação, teste real e ativação limitada. Migrations no hospedado, merge, variáveis e
+8. Só então discutir publicação, teste real e ativação limitada. Migrations no hospedado, merge, variáveis e
    abertura de portões continuam exigindo ordem explícita.
 
 ## WhatsApp / YCloud — PAUSADA

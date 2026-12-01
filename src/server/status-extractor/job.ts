@@ -2,7 +2,12 @@ import { z } from "zod";
 
 import { uuidSchema } from "@/lib/uuid";
 import type { ExtractionModelEnv } from "@/server/status-extractor/model";
-import { runStatusExtraction, type ExtractionRunInput, type ExtractionRunResult } from "@/server/status-extractor/run";
+import {
+  runStatusExtraction,
+  toPersistedExtractionResult,
+  type ExtractionRunInput,
+  type PersistedExtractionResult,
+} from "@/server/status-extractor/run";
 
 /**
  * Job interno do extrator (docs/decisoes/conversas-extrator.md, "Disparo do processamento"). PROPOSTA desta etapa:
@@ -12,18 +17,21 @@ import { runStatusExtraction, type ExtractionRunInput, type ExtractionRunResult 
  * Desenho:
  *   - o CRM grava uma mensagem elegível e publica `praxis/conversas.status-extraction.requested` só com IDs
  *     (`workspaceId`, `conversationId`, `messageId`). O texto NUNCA vai no evento: o job lê o contexto no banco;
- *   - reentrega: a deduplicação por `id` do evento NÃO vale para funções com `debounce` (documentação do Inngest).
- *     A função declara `idempotency: "event.data.messageId"` (uma execução por mensagem em 24 h, combinação que a
- *     documentação indica para debounce), mas o servidor local (CLI 1.52.0) executou a reentrega mesmo assim. Por
- *     isso o desenho NÃO depende dela: uma reentrega pode gerar nova execução, que lê o contexto atual e produz o
- *     MESMO resultado (mesmas propostas, mesmas chaves) — em observação nada é gravado, e numa aplicação futura o
- *     aplicador devolve a mesma decisão para a mesma chave. Confirmar o comportamento na nuvem faz parte da ativação;
+ *   - reentrega e execuções simultâneas: a deduplicação por `id` do evento NÃO vale para funções com `debounce`
+ *     (documentação do Inngest), e o servidor local (CLI 1.52.0) executou a reentrega mesmo com a `idempotency`
+ *     declarada. Por isso a proteção contra chamadas repetidas ao modelo fica no PRAXIS: antes da chamada, o extrator
+ *     reserva o lote no banco (`guard.ts`); uma reentrega ou uma execução simultânea do mesmo lote termina em
+ *     `batch_already_analyzed`, sem chamar o modelo. A `idempotency` continua declarada só como redução de execuções;
  *   - `debounce` por conversa (`event.data.conversationId`), 20 s por padrão, configurável por
  *     `STATUS_EXTRACTOR_DEBOUNCE_SECONDS` (5 a 90): mensagens próximas da mesma conversa viram UMA execução, com o
  *     último evento; outra conversa tem a própria espera e roda de forma independente. `timeout` de 3 min impede que
  *     uma conversa muito ativa adie a leitura indefinidamente;
- *   - concorrência 1 (cabe no teto do plano) e um único `step.run`, que devolve só ids, referências, códigos e
- *     contagens (o retorno do passo fica guardado no Inngest: nada de texto);
+ *   - concorrência 1 (cabe no teto do plano) e um único `step.run`, que devolve SÓ o resultado guardável
+ *     (`toPersistedExtractionResult`: códigos, status do catálogo, referências conferidas, ids e contagens — o retorno
+ *     do passo fica guardado no Inngest);
+ *   - falha ANTES da chamada (reserva indisponível, contexto indisponível, provedor que comprovadamente não processou)
+ *     lança um erro de código fixo (`StatusExtractionRetryableError`, sem texto) para o Inngest tentar de novo (até
+ *     `retries`); a reserva liberada permite a nova tentativa. Resultado incerto depois da chamada NÃO é repetido;
  *   - sempre em OBSERVAÇÃO (`observeOnly`): zero chamadas ao aplicador, qualquer que seja
  *     `STATUS_EXTRACTOR_APPLY_ENABLED`. Aplicar pelo job exige outra etapa.
  *
@@ -95,14 +103,30 @@ export function parseStatusExtractionRequestedEvent(event: unknown): { ok: true;
 
 export type StatusExtractionJobDeps = Pick<ExtractionRunInput, "client" | "model" | "env">;
 
-export type StatusExtractionJobResult = { outcome: "invalid_event" } | ExtractionRunResult;
+export type StatusExtractionJobResult = { outcome: "invalid_event" } | PersistedExtractionResult;
 
-type Step = { run: (id: string, fn: () => Promise<ExtractionRunResult>) => Promise<unknown> };
+type Step = { run: (id: string, fn: () => Promise<PersistedExtractionResult>) => Promise<unknown> };
+
+/** Falha antes de qualquer chamada ao modelo: o Inngest tenta de novo. A mensagem é só o código. */
+export class StatusExtractionRetryableError extends Error {
+  constructor(public readonly code: string) {
+    super(`status_extraction_retry:${code}`);
+    this.name = "StatusExtractionRetryableError";
+  }
+}
+
+/** Repetível = nada foi enviado ao provedor nesta tentativa (nem reservado, ou reservado e liberado). */
+export function retryableCode(r: PersistedExtractionResult): string | null {
+  if (r.status === "guard_error") return r.code ?? "guard_unavailable";
+  if (r.status === "model_not_sent") return "model_not_sent";
+  if (r.status === "context_error" && r.code === "unknown") return "context_unavailable";
+  return null;
+}
 
 /**
  * Corpo da função: evento inválido → resultado fixo, sem passo e sem banco. Válido → um passo que lê o contexto da
- * conversa (o mais recente no momento da execução, que já inclui todas as mensagens agrupadas) e roda o extrator em
- * observação. As dependências são resolvidas dentro do passo.
+ * conversa (o mais recente no momento da execução, que já inclui todas as mensagens agrupadas), reserva o lote e roda
+ * o extrator em observação; devolve só o resultado guardável. As dependências são resolvidas dentro do passo.
  */
 export async function handleStatusExtractionRequested(
   { event, step }: { event: unknown; step: Step },
@@ -111,5 +135,10 @@ export async function handleStatusExtractionRequested(
   const parsed = parseStatusExtractionRequestedEvent(event);
   if (!parsed.ok) return { outcome: "invalid_event" } satisfies StatusExtractionJobResult;
   const { workspaceId, conversationId } = parsed.request;
-  return step.run(STATUS_EXTRACTION_STEP_ID, () => runStatusExtraction({ ...deps(), workspaceId, conversationId, observeOnly: true }));
+  return step.run(STATUS_EXTRACTION_STEP_ID, async () => {
+    const result = toPersistedExtractionResult(await runStatusExtraction({ ...deps(), workspaceId, conversationId, observeOnly: true }));
+    const retry = retryableCode(result);
+    if (retry) throw new StatusExtractionRetryableError(retry);
+    return result;
+  });
 }

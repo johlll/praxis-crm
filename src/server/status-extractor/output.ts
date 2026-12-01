@@ -45,7 +45,9 @@ export const modelOutputSchema = z
           .object({
             track: z.enum(["attendance", "case_progress"]),
             change: z.enum(["set_status", "set_current_step"]),
-            to_status: z.string().max(40).nullable(),
+            // Texto livre só até o limite técnico: um valor fora do catálogo recusa SÓ esta proposta
+            // (`not_in_catalog`), sem derrubar as outras; o valor nunca vai para o relatório (`catalogStatus`).
+            to_status: z.string().max(1000).nullable(),
             step_ref: z.string().regex(STEP_REF).nullable(),
             evidence: z
               .array(z.object({ message_ref: z.string().regex(MESSAGE_REF), statement: z.enum(EXTRACTOR_STATEMENTS) }).strict())
@@ -131,6 +133,48 @@ const CASE_RULES: Record<string, { from: readonly string[]; kinds: readonly ("cl
   aguardando_cliente: { from: ["nao_informado", "em_analise", "em_execucao", "aguardando_terceiros"], kinds: ["office"] },
   documentos_recebidos: { from: ["aguardando_documentos"], kinds: ["client_file"] },
 };
+
+/**
+ * O status pedido, só se for do catálogo DAQUELA trilha; qualquer outro texto vira nulo. É o único valor de `to_status`
+ * que sai do extrator (relatório e resultado guardado): um trecho de conversa posto pelo modelo nesse campo nunca é
+ * repetido.
+ */
+export function catalogStatus(track: string, value: string | null): string | null {
+  if (value === null) return null;
+  const rules = track === "attendance" ? ATTENDANCE_RULES : track === "case_progress" ? CASE_RULES : null;
+  return rules && Object.hasOwn(rules, value) ? value : null;
+}
+
+/**
+ * Mensagens que o validador (`deriveProposals`) aceitaria como evidência de ALGUMA proposta do catálogo numa trilha
+ * disponível — as mesmas regras, sem a classificação do modelo ("fact"), que só existe depois da chamada:
+ *   - trilha disponível: atendimento sem pausa; caso presente (inequívoco e ganho) e sem pausa;
+ *   - elegível no tempo para aquela trilha e texto NÃO cortado;
+ *   - tipo de evidência aceito por alguma mudança possível a partir do status atual (um arquivo do cliente com
+ *     `text: null` conta: sustenta `documentos_recebidos` e `aguardando_escritorio`); no roteiro, só se houver etapa
+ *     pendente posterior à atual, e com autor cliente ou escritório.
+ * Sem nenhuma, o modelo não é chamado. A ordem de entrada é preservada.
+ */
+export function potentialEvidence(context: ExtractionContext, messages: readonly ContextMessage[]): ContextMessage[] {
+  const reachable = (rules: typeof ATTENDANCE_RULES, status: string) =>
+    new Set(Object.entries(rules).filter(([to, r]) => to !== status && r.from.includes(status)).flatMap(([, r]) => r.kinds));
+  const attendanceKinds = context.attendance.paused ? new Set<string>() : reachable(ATTENDANCE_RULES, context.attendance.status);
+  const caseKinds = new Set<string>();
+  const c = context.case;
+  if (c && !c.paused) {
+    reachable(CASE_RULES, c.status).forEach((k) => caseKinds.add(k));
+    const plan = c.plan;
+    const current = plan?.steps.find((s) => s.step_id === plan.current_step_id);
+    if (plan?.steps.some((s) => !s.completed && (!current || s.position > current.position))) {
+      for (const k of ["client", "client_file", "office"]) caseKinds.add(k);
+    }
+  }
+  return messages.filter((m) => {
+    if (m.text_truncated) return false;
+    const kind = kindOf(m);
+    return (m.eligible_attendance && attendanceKinds.has(kind)) || (m.eligible_case && caseKinds.has(kind));
+  });
+}
 
 function kindOf(m: ContextMessage): "client" | "client_file" | "office" | "other" {
   if (m.author === "office") return "office";
