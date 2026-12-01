@@ -2,12 +2,17 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
-import { uuidSchema } from "@/lib/uuid";
 import type { StatusAutomationProposal } from "@/server/status-automation/apply";
 import type { ContextMessage, ExtractionContext } from "@/server/status-extractor/context";
+import type { PayloadRefs } from "@/server/status-extractor/payload";
 
 /**
  * Resposta do modelo → propostas estritas para o aplicador (docs/decisoes/conversas-extrator.md).
+ *
+ * O modelo não vê ids do banco: cita REFERÊNCIAS TEMPORÁRIAS (`m3`, `e2`) do payload desta execução. Um id (ou
+ * qualquer outra forma) na resposta invalida a resposta inteira; uma referência bem formada que não existe no payload
+ * é resolvida para um marcador fora do contexto e recusada pelas mesmas regras (`evidence_not_in_context`,
+ * `step_not_pending_after_current`). A resolução acontece no CRM, com o mapa guardado só na memória.
  *
  * A resposta é lida com esquema ESTRITO (campo extra, tipo errado, texto fora do JSON = resposta inválida, nenhuma
  * proposta). Depois, cada proposta é conferida contra o CONTEXTO (não contra o que o modelo diz):
@@ -28,6 +33,10 @@ import type { ContextMessage, ExtractionContext } from "@/server/status-extracto
 
 export const EXTRACTOR_STATEMENTS = ["fact", "request", "hypothesis", "negation", "quotation"] as const;
 
+/** Referências temporárias do payload (`m1`…`m99`, `e1`…`e99`). */
+const MESSAGE_REF = /^m[1-9][0-9]?$/;
+const STEP_REF = /^e[1-9][0-9]?$/;
+
 export const modelOutputSchema = z
   .object({
     proposals: z
@@ -37,9 +46,9 @@ export const modelOutputSchema = z
             track: z.enum(["attendance", "case_progress"]),
             change: z.enum(["set_status", "set_current_step"]),
             to_status: z.string().max(40).nullable(),
-            step_id: uuidSchema.nullable(),
+            step_ref: z.string().regex(STEP_REF).nullable(),
             evidence: z
-              .array(z.object({ message_id: uuidSchema, statement: z.enum(EXTRACTOR_STATEMENTS) }).strict())
+              .array(z.object({ message_ref: z.string().regex(MESSAGE_REF), statement: z.enum(EXTRACTOR_STATEMENTS) }).strict())
               .min(1)
               .max(20),
           })
@@ -50,6 +59,33 @@ export const modelOutputSchema = z
   .strict();
 
 export type ModelOutput = z.infer<typeof modelOutputSchema>;
+
+/** A resposta com as referências trocadas pelos ids do banco (uso interno do CRM). */
+export type ResolvedModelOutput = {
+  proposals: {
+    track: "attendance" | "case_progress";
+    change: "set_status" | "set_current_step";
+    to_status: string | null;
+    step_id: string | null;
+    evidence: { message_id: string; statement: (typeof EXTRACTOR_STATEMENTS)[number] }[];
+  }[];
+};
+
+/**
+ * Troca as referências temporárias pelos ids, com o mapa desta execução. Referência inexistente vira um marcador
+ * que não está no contexto (`ref:m42`): a proposta cai nas regras normais, sem caminho especial.
+ */
+export function resolveModelOutput(output: ModelOutput, refs: PayloadRefs): ResolvedModelOutput {
+  return {
+    proposals: output.proposals.map((p) => ({
+      track: p.track,
+      change: p.change,
+      to_status: p.to_status,
+      step_id: p.step_ref === null ? null : (refs.steps.get(p.step_ref) ?? `ref:${p.step_ref}`),
+      evidence: p.evidence.map((e) => ({ message_id: refs.messages.get(e.message_ref) ?? `ref:${e.message_ref}`, statement: e.statement })),
+    })),
+  };
+}
 
 export type OutputParseResult = { ok: true; output: ModelOutput } | { ok: false; reason: "not_json" | "schema" };
 
@@ -147,9 +183,17 @@ export function idempotencyKeyFor(p: IdempotencyKeyInput): string {
   return deterministicKey(FINGERPRINT_FIELDS.map(value));
 }
 
+/** Por que a proposta encaminhada foi a escolhida para o seu alvo (modo de observação). */
+export type SelectionReason =
+  | "only_proposal" // a única proposta válida para aquele alvo e versão
+  | "most_recent_evidence" // entre equivalentes, a apoiada na mensagem mais recente
+  | "smaller_evidence_list"; // empate na mais recente: a menor lista de evidências ordenada
+
 export type DerivedProposals = {
   proposals: StatusAutomationProposal[];
   rejected: { index: number; reason: ProposalRejection }[];
+  /** As encaminhadas: índice na resposta, motivo da escolha e a chave enviada ao aplicador. */
+  selected: { index: number; reason: SelectionReason; idempotencyKey: string }[];
 };
 
 /** Proposta que passou na validação individual, ainda sem a seleção por alvo. */
@@ -186,11 +230,12 @@ function preferred(a: Candidate, b: Candidate): number {
  *     compartilham a versão do caso no aplicador) → todas descartadas com `conflicting_proposals`; nada é
  *     encaminhado para aquele alvo e o CRM fica como está. Outros grupos seguem normalmente.
  */
-function selectByTarget(candidates: Candidate[]): { proposals: StatusAutomationProposal[]; rejected: DerivedProposals["rejected"] } {
+function selectByTarget(candidates: Candidate[]): Omit<DerivedProposals, "rejected"> & { rejected: DerivedProposals["rejected"] } {
   const groups = new Map<string, Candidate[]>();
   for (const c of candidates) groups.set(c.target, [...(groups.get(c.target) ?? []), c]);
   const proposals: (StatusAutomationProposal & { idempotencyKey: string })[] = [];
   const rejected: DerivedProposals["rejected"] = [];
+  const selected: DerivedProposals["selected"] = [];
   for (const group of groups.values()) {
     if (new Set(group.map((c) => c.change)).size > 1) {
       for (const c of group) rejected.push({ index: c.index, reason: "conflicting_proposals" });
@@ -198,6 +243,12 @@ function selectByTarget(candidates: Candidate[]): { proposals: StatusAutomationP
     }
     const [chosen, ...others] = [...group].sort(preferred);
     proposals.push(chosen!.proposal);
+    const equivalent = others.find((c) => c.proposal.idempotencyKey !== chosen!.proposal.idempotencyKey);
+    selected.push({
+      index: chosen!.index,
+      reason: !equivalent ? "only_proposal" : equivalent.latest !== chosen!.latest ? "most_recent_evidence" : "smaller_evidence_list",
+      idempotencyKey: chosen!.proposal.idempotencyKey,
+    });
     for (const c of others) {
       rejected.push({ index: c.index, reason: c.proposal.idempotencyKey === chosen!.proposal.idempotencyKey ? "duplicate" : "equivalent_proposal" });
     }
@@ -205,10 +256,11 @@ function selectByTarget(candidates: Candidate[]): { proposals: StatusAutomationP
   // Ordem do encaminhamento também independente da resposta: atendimento antes do caso, depois pela chave.
   const rank = (p: StatusAutomationProposal) => (p.track === "attendance" ? 0 : 1);
   proposals.sort((a, b) => rank(a) - rank(b) || (a.idempotencyKey < b.idempotencyKey ? -1 : 1));
-  return { proposals, rejected };
+  selected.sort((a, b) => a.index - b.index);
+  return { proposals, rejected, selected };
 }
 
-export function deriveProposals(context: ExtractionContext, output: ModelOutput, extractorRef: string): DerivedProposals {
+export function deriveProposals(context: ExtractionContext, output: ResolvedModelOutput, extractorRef: string): DerivedProposals {
   const byId = new Map(context.messages.map((m) => [m.message_id, m]));
   const position = new Map(context.messages.map((m, i) => [m.message_id, i]));
   const candidates: Candidate[] = [];
@@ -278,5 +330,9 @@ export function deriveProposals(context: ExtractionContext, output: ModelOutput,
   });
 
   const selected = selectByTarget(candidates);
-  return { proposals: selected.proposals, rejected: [...rejected, ...selected.rejected].sort((a, b) => a.index - b.index) };
+  return {
+    proposals: selected.proposals,
+    rejected: [...rejected, ...selected.rejected].sort((a, b) => a.index - b.index),
+    selected: selected.selected,
+  };
 }

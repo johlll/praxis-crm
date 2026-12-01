@@ -1,7 +1,7 @@
 # Praxis — ponto de retomada
 
-Atualizado em 30/11/2026 (horário de Brasília), na branch `feat/conversas-extrator` (sincronização da #366 com a
-`main` e correções das pendências 1, 2 e 5 do extrator).
+Atualizado em 01/12/2026 (horário de Brasília), na branch `feat/conversas-extrator` (#366: conteúdo enviado ao
+modelo, disparo proposto e modo de observação do extrator — pendências 3 e 4).
 
 Registro de onde cada frente parou. **Não é consulta em tempo real**: antes de qualquer ação externa, reconferir a
 `main`, os HEADs das PRs, o histórico de migrations do banco hospedado e as travas. Ao retomar uma frente pausada,
@@ -165,8 +165,11 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 - Entrega: correção do alvo do aplicador (o caso podia mudar enquanto ele esperava a trava; reproduzido por dois
   caminhos reais locais e coberto por regressão); leitura de contexto restrita; instruções e esquema estritos;
   quatro camadas desligadas (`STATUS_EXTRACTOR_ENABLED`, portão do banco, modelo não configurado,
-  `STATUS_EXTRACTOR_APPLY_ENABLED`). Só respostas SIMULADAS; nenhum provedor implementado ou chamado. Sem rota,
-  job ou agendamento. **A correção do alvo ainda não está no hospedado.**
+  `STATUS_EXTRACTOR_APPLY_ENABLED`). Só respostas SIMULADAS; nenhum provedor implementado ou chamado. Em 01/12: o
+  conteúdo enviado ao modelo é montado no CRM (minimizado, identificadores diretos mascarados, referências
+  temporárias, anexos fora), o modo de observação explica cada escolha ou recusa, e o job interno está **proposto e
+  testado, mas não registrado em nenhuma rota e sem publicador**. **A correção do alvo ainda não está no
+  hospedado.**
 
 ### Pendências da revisão, antes de conectar um modelo
 
@@ -178,8 +181,21 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
    mensagem (exatamente 1.500 caracteres não é corte), o prompt (`extrator-v2`) recebe o sinal e proíbe citá-lo, e
    o validador recusa evidência cortada (`evidence_truncated`) mesmo classificada como fato. Testado com uma
    negação depois do corte.
-3. Retirar campos de nome e telefone não anonimiza: o corpo das mensagens ainda pode conter dados pessoais.
-4. Disparo e local do processamento fazem parte da entrega funcional, não são detalhe para adiar sem prazo.
+3. **Tratado na #366 em 01/12** (falta revisão): o CRM monta o conteúdo enviado ao modelo — só mensagens recentes
+   necessárias (citáveis entre as últimas 20, mais até 3 anteriores), autor genérico, tipo de conteúdo, sinal de
+   corte, estado atual e etapas relevantes; texto só de mensagem de texto, com links, e-mails, processo, CNPJ, CPF,
+   telefone, datas e sequências longas de dígitos mascarados; anexos, legendas, URLs de mídia e histórico integral
+   fora; mensagens e etapas citadas por referências temporárias (`m1`, `e1`), resolvidas no CRM. Testado que
+   "enviei" em texto e um arquivo recebido de fato chegam diferentes ao modelo e só o arquivo sustenta
+   `documentos_recebidos`. Registrado que **mascarar identificadores não torna a conversa anônima**: continua
+   sendo dado pessoal.
+4. **Proposto na #366 em 01/12** (falta revisão; ativação é etapa separada): job interno
+   `conversas-status-extractor` disparado por `praxis/conversas.status-extraction.requested` (só ids), agrupando por
+   conversa com 20 s configuráveis, sempre em observação e sem texto em log ou retorno. Validado no servidor local
+   do Inngest com dados fictícios: três mensagens próximas → uma execução; outra conversa independente; a
+   reentrega gerou nova execução (a deduplicação por id não vale com agrupamento, e o servidor local não aplicou a
+   idempotência declarada), com resultado idêntico e nada gravado. Piloto hospedado: portão de leitura próprio,
+   separado do portão do aplicador (só documentado; o portão continua fechado).
 5. **Corrigido na #366 em 30/11** (falta revisão): depois da validação individual, as propostas válidas são
    agrupadas pelo alvo efetivo da trilha e pela versão (atendimento → conversa; andamento e roteiro → caso, num
    grupo só, porque compartilham a versão no aplicador). Mesma mudança → um encaminhamento, escolhido sem depender
@@ -201,12 +217,13 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
 ### Como retomar, quando houver ordem
 
 1. Reconferir #366, `main`, histórico de migrations e travas.
-2. Revisar a correção da pendência 5 (já com regressão) e resolver as pendências 3 e 4 antes da avaliação.
+2. Revisar as pendências 3, 4 e 5 (conteúdo enviado, disparo proposto e seleção por alvo; todas com regressão).
 3. Adaptador para `gpt-6-luna` (conforme disponibilidade na conta): credencial exclusiva, resposta estruturada,
    sem ferramentas ou navegação, com limites de entrada, saída, tempo e custo.
 4. Testar com conversas fictícias e aplicação desligada, dentro dos US$ 2.
-5. Definir o processamento após mensagens novas do cliente ou do escritório, agrupando as próximas, sem chamada
-   duplicada (janela de poucos segundos foi sugestão, não decisão).
+5. Ativar o job proposto (etapa separada, com ordem): app, publicador depois da gravação da mensagem, variável
+   própria, consumo do plano do Inngest e confirmação, na nuvem, do comportamento da reentrega com agrupamento.
+6. Piloto hospedado em observação: migration do portão de leitura separado do aplicador, com autorização.
 6. Guardar só metadados mínimos de custo e resultado; não registrar conversas em log. `store: false` não é
    retenção zero. Conferir contrato, retenção, região e aprovação do responsável antes de dados reais.
 7. Só então discutir publicação, teste real e ativação limitada. Migrations no hospedado, merge, variáveis e
