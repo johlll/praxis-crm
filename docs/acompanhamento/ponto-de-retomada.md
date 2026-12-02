@@ -227,6 +227,10 @@ Medido com o Inngest local, dois jobs concorrentes e a reserva real no Postgres 
 modelo** (1 por lote: A, B e a mensagem nova de A); a reentrega gerou 4 execuções e **nenhuma** chamada; o lote só de
 mensagens cortadas, nenhuma. Sem a reserva, o mesmo roteiro faria 14 chamadas.
 
+CI do commit `86269c9`: https://github.com/johlll/praxis-crm/actions/runs/46652245197 — verde na 2ª tentativa (a
+1ª caiu ao baixar o `age` do GitHub, erro de rede 55, depois de unitários, pgTAP e as duas concorrências passarem;
+reexecutada só a parte que falhou). PR #366 aberta para revisão; job sem rota e sem publicador.
+
 ### Autorização registrada para quando a frente for retomada (NÃO é ordem para executar agora)
 
 - OpenAI, mesma conta/organização da Vitória, modelo de avaliação inicial `gpt-6-luna`, **até US$ 2 no total**, só
