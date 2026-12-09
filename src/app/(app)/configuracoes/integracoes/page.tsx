@@ -16,6 +16,12 @@ import { listCalendarConnections, listChoosableCalendars } from "@/modules/calen
 import { requireMembership, roleHasPermission } from "@/server/authz/permissions";
 import { getCalendarProvider } from "@/server/calendar/provider";
 
+/** Situação de uma conexão da equipe em palavras (o valor técnico não aparece na tela). */
+function teamStatusLabel(c: { status: string; calendarId: string | null }): string {
+  if (c.status === "needs_reauth") return "precisa autorizar de novo";
+  return c.calendarId ? "conectada" : "falta escolher a agenda";
+}
+
 export const metadata: Metadata = {
   title: "Integrações — Praxis CRM Jurídico",
 };
@@ -144,7 +150,7 @@ export default async function IntegracoesPage({
                   <div key={c.id} className="flex items-center justify-between gap-3 text-body">
                     <span>
                       {c.googleAccountEmail}
-                      <span className="ml-2 text-meta text-text-tertiary">{c.status}</span>
+                      <span className="ml-2 text-meta text-text-tertiary">{teamStatusLabel(c)}</span>
                     </span>
                     <DisconnectCalendarForm connectionId={c.id} />
                   </div>

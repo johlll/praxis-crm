@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   providerError: false,
   connections: [] as unknown[],
   connectionsError: false,
+  overview: null as null | Record<string, unknown>,
+  overviewError: false,
   channels: [] as { isSimulator: boolean; status: string; displayPhoneNumber: string; label: string }[],
   channelsError: false,
   calls: [] as string[],
@@ -35,6 +37,11 @@ vi.mock("@/modules/calendar/queries", () => ({
     mocks.calls.push(`listCalendarConnections:${workspaceId}`);
     if (mocks.connectionsError) throw new Error("segredo interno do banco");
     return mocks.connections;
+  },
+  getCalendarSyncOverview: async (workspaceId: string) => {
+    mocks.calls.push(`getCalendarSyncOverview:${workspaceId}`);
+    if (mocks.overviewError) throw new Error("função ainda não existe no banco");
+    return mocks.overview ?? { connectionId: null, lastSuccessAt: null, failing: false, failedAt: null, attentionLinks: 0, othersFailing: null };
   },
 }));
 vi.mock("@/modules/conversations/queries", () => ({
@@ -64,7 +71,12 @@ const connection = (patch: Partial<Connection>): Connection => ({
   createdAt: "2026-11-01T00:00:00Z",
   ...patch,
 });
-const load = (role: Parameters<typeof loadIntegrationCards>[0]["role"] = "owner") => loadIntegrationCards({ workspaceId: "w-1", role });
+const NOW = new Date("2026-12-09T15:00:00Z");
+const load = (role: Parameters<typeof loadIntegrationCards>[0]["role"] = "owner") =>
+  loadIntegrationCards({ workspaceId: "w-1", role, now: NOW });
+const overview = (patch: Record<string, unknown> = {}) => ({
+  connectionId: "c", lastSuccessAt: null, failing: false, failedAt: null, attentionLinks: 0, othersFailing: null, ...patch,
+});
 const byId = async (id: string, role: Parameters<typeof loadIntegrationCards>[0]["role"] = "owner") =>
   (await load(role)).find((c) => c.id === id)!;
 
@@ -73,6 +85,8 @@ beforeEach(() => {
   mocks.providerError = false;
   mocks.connections = [];
   mocks.connectionsError = false;
+  mocks.overview = null;
+  mocks.overviewError = false;
   mocks.channels = [];
   mocks.channelsError = false;
   mocks.calls.length = 0;
@@ -126,7 +140,7 @@ describe("cartões e categorias", () => {
 describe("Google Agenda", () => {
   it("ambiente sem configuração: diz isso e não consulta conexões", async () => {
     const card = await byId("google-agenda");
-    expect(card.state).toMatchObject({ label: "Não configurado neste ambiente", tone: "unavailable" });
+    expect(card.state).toMatchObject({ label: "Configuração pendente", tone: "unavailable" });
     expect(card.action).toEqual({ href: "/configuracoes/integracoes", label: "Abrir configuração" });
     expect(mocks.calls.filter((c) => c.startsWith("listCalendarConnections"))).toEqual([]);
   });
@@ -142,12 +156,13 @@ describe("Google Agenda", () => {
 
   it.each<[string, Partial<Connection> | null, string, string, string]>([
     ["ativa com agenda", {}, "Sua conta: conectada", "ok", "Gerenciar"],
-    ["sem agenda escolhida", { calendarId: null }, "Sua conta: falta escolher a agenda", "attention", "Gerenciar"],
-    ["precisa autorizar", { status: "needs_reauth" }, "Sua conta: precisa autorizar de novo", "attention", "Gerenciar"],
+    ["sem agenda escolhida", { calendarId: null }, "Configuração pendente: escolha a agenda", "attention", "Gerenciar"],
+    ["precisa autorizar", { status: "needs_reauth" }, "Conexão exige ação: autorize de novo", "attention", "Gerenciar"],
     ["sem conexão própria", null, "Sua conta: não conectada", "neutral", "Configurar"],
   ])("conexão pessoal %s", async (_, mine, label, tone, action) => {
     mocks.provider = { kind: "google" };
     mocks.connections = mine ? [connection(mine)] : [];
+    mocks.overview = overview({ connectionId: mine ? "c" : null });
     const card = await byId("google-agenda", "lawyer");
     expect(card.state).toMatchObject({ label, tone });
     expect(card.action).toEqual({ href: "/configuracoes/integracoes", label: action });
@@ -169,7 +184,75 @@ describe("Google Agenda", () => {
     for (const role of ["manager", "lawyer", "sales"] as const) {
       expect((await byId("google-agenda", role)).state.lines).toEqual([]);
     }
+    mocks.overview = overview({ connectionId: null, othersFailing: 2 });
+    expect((await byId("google-agenda", "owner")).state.lines).toContain("Equipe: 2 conexões com falha na sincronização.");
     expect(JSON.stringify(await load("owner"))).not.toMatch(/secret|exemplo\.test/i);
+  });
+
+  describe("sincronização da própria conexão", () => {
+    beforeEach(() => {
+      mocks.provider = { kind: "google" };
+      mocks.connections = [connection({})];
+    });
+
+    it("conectada com registro: mostra a última sincronização concluída", async () => {
+      mocks.overview = overview({ lastSuccessAt: "2026-12-09T14:48:00Z" });
+      const card = await byId("google-agenda", "lawyer");
+      expect(card.state).toEqual({ tone: "ok", label: "Sua conta: conectada", lines: ["Última sincronização concluída há 12 minutos."] });
+    });
+
+    it("sem registro confiável: não inventa data", async () => {
+      mocks.overview = overview();
+      const card = await byId("google-agenda", "lawyer");
+      expect(card.state.lines).toEqual(["Ainda não há sincronização concluída registrada."]);
+      expect(JSON.stringify(card.state)).not.toMatch(/há \d/);
+    });
+
+    it("falha registrada: estado próprio, distinto de configuração e de ação na conexão", async () => {
+      mocks.overview = overview({ lastSuccessAt: "2026-12-08T15:00:00Z", failing: true, failedAt: "2026-12-09T14:30:00Z", attentionLinks: 1 });
+      const card = await byId("google-agenda", "lawyer");
+      expect(card.state).toEqual({
+        tone: "failure",
+        label: "Falha na sincronização",
+        lines: ["A última tentativa falhou há 30 minutos.", "Última sincronização concluída há 24 horas.", "1 compromisso precisa de atenção na Agenda."],
+      });
+      expect(card.action).toEqual({ href: "/configuracoes/integracoes", label: "Gerenciar" });
+    });
+
+    it("compromissos com envio incerto também contam como falha", async () => {
+      mocks.overview = overview({ lastSuccessAt: "2026-12-09T14:00:00Z", attentionLinks: 3 });
+      expect((await byId("google-agenda", "lawyer")).state).toMatchObject({
+        tone: "failure",
+        lines: ["3 compromissos precisam de atenção na Agenda.", "Última sincronização concluída há 60 minutos."],
+      });
+    });
+
+    it("precisa autorizar de novo prevalece sobre a sincronização", async () => {
+      mocks.connections = [connection({ status: "needs_reauth" })];
+      mocks.overview = overview({ failing: true, failedAt: "2026-12-09T14:30:00Z" });
+      expect((await byId("google-agenda", "lawyer")).state.label).toBe("Conexão exige ação: autorize de novo");
+    });
+
+    it("se a situação não puder ser lida, mostra a conexão sem verde e sem 'erro' no cartão inteiro", async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      mocks.overviewError = true;
+      const card = await byId("google-agenda", "lawyer");
+      expect(card.state).toEqual({
+        tone: "neutral",
+        label: "Sua conta: conectada",
+        lines: ["Não foi possível consultar a situação da sincronização agora."],
+      });
+      expect(log.mock.calls.flat().join(" ")).not.toMatch(/função ainda não existe/);
+      log.mockRestore();
+    });
+
+    it("sem provedor ou sem permissão, a situação nem é consultada", async () => {
+      mocks.provider = null;
+      await byId("google-agenda");
+      mocks.provider = { kind: "google" };
+      await byId("google-agenda", "viewer");
+      expect(mocks.calls.filter((c) => c.startsWith("getCalendarSyncOverview"))).toEqual([]);
+    });
   });
 
   it("provedor simulado é identificado como ambiente de teste", async () => {

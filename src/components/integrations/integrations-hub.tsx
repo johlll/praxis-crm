@@ -22,6 +22,7 @@ import { categoryCounts, type Category, type IntegrationCard, type StateTone } f
 const TONE_TEXT: Record<StateTone, string> = {
   ok: "text-success",
   attention: "text-warning",
+  failure: "text-danger",
   neutral: "text-text-secondary",
   unavailable: "text-text-muted",
   error: "text-danger",
@@ -30,6 +31,7 @@ const TONE_TEXT: Record<StateTone, string> = {
 const TONE_DOT: Record<StateTone, string> = {
   ok: "bg-success",
   attention: "bg-warning",
+  failure: "bg-danger",
   neutral: "bg-info",
   unavailable: "bg-text-disabled",
   error: "bg-danger",
