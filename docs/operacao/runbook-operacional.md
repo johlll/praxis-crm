@@ -152,6 +152,10 @@ Com as frequências finais (30 dias):
   (`a11-process-form-submission`: um run, um passo e a finalização, mais as novas tentativas) saem dessa margem.
 - **A Agenda e o WhatsApp NÃO podem ser ativados sem um novo cálculo** do consumo, nem nenhuma rotina periódica nova
   ou frequência maior.
+- **Cálculo para a Agenda (9/12/2026, ainda NÃO ativada):** `b2-calendar-maintenance` tem um passo e roda a cada
+  15 minutos (`TZ=UTC */15 * * * *`): 2.880 runs e **8.640 execuções por mês**. Com ela, o periódico vai a
+  **36.810** e a margem para eventos cai para cerca de **13.190**. Rodadas controladas no Preview também contam.
+  Antes de ligar, conferir o acumulado do mês no painel (Billing → Usage); o webhook da agenda não usa o Inngest.
 - **Atingir o limite PAUSA as funções no Hobby** ([inngest.com/pricing](https://www.inngest.com/pricing)) — inclusive
   a A11 por evento. **Nenhuma garantia de gratuidade depende de cobrança automática:** nenhum plano pago foi
   contratado e o limite de gastos não foi alterado.
