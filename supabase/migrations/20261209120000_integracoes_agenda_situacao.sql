@@ -10,7 +10,8 @@
 --   * quantos compromissos da própria conexão precisam de atenção ou estão
 --     com envio ao Google falho/incerto;
 --   * para owner/admin (`calendar.manage`), quantas OUTRAS conexões do
---     escritório estão com falha — só a contagem, sem nome nem e-mail.
+--     escritório estão com falha (leitura OU envio, mesmo critério do
+--     cartão pessoal) — só a contagem, sem nome nem e-mail.
 --
 -- Mesmo recorte de list_calendar_connections: ambiente autenticado do
 -- chamador (cabeçalho assinado), conexões não desconectadas, membro ativo.
@@ -57,12 +58,21 @@ begin
   end if;
 
   if v_role in ('owner', 'admin') then
+    -- Mesmo critério do cartão pessoal: falha na leitura do Google (última
+    -- execução) OU algum compromisso com envio ao Google falho/incerto ou
+    -- precisando de atenção.
     select count(*)::int into v_others_failing
     from public.calendar_connections c
-    join public.calendar_sync_state s
-      on s.connection_id = c.id and s.calendar_id = c.calendar_id and s.environment = v_env
     where c.workspace_id = p_workspace_id and c.environment = v_env and c.status = 'active'
-      and c.user_id <> v_actor and s.last_error_at is not null;
+      and c.user_id <> v_actor
+      and (
+        exists (select 1 from public.calendar_sync_state s
+                where s.connection_id = c.id and s.calendar_id = c.calendar_id
+                  and s.environment = v_env and s.last_error_at is not null)
+        or exists (select 1 from public.calendar_event_links l
+                   where l.connection_id = c.id and l.environment = v_env and l.activity_id is not null
+                     and (l.status = 'needs_attention' or (l.status = 'linked' and l.sync_state in ('failed', 'uncertain'))))
+      );
   end if;
 
   return jsonb_build_object(

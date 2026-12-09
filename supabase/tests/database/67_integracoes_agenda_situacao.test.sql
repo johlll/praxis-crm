@@ -2,7 +2,7 @@
 -- (migration 20261209120000). Registros criados aqui mesmo; nada existente é tocado.
 
 begin;
-select plan(24);
+select plan(25);
 
 insert into public.calendar_environment_keys (environment, signing_key) values
   ('production', 'chave-de-producao-de-teste-0123456789ab'),
@@ -149,6 +149,11 @@ where connection_id = :'c_adv'::uuid and calendar_id = 'agenda-adv';
 set local role authenticated;
 select pg_temp.as_user(:'adv'::uuid, :'h_preview');
 select is((get_calendar_sync_overview(:'ws'::uuid)->>'failing')::boolean, false, 'novo sucesso: sai da falha');
+reset role;
+set local role authenticated;
+select pg_temp.as_user(:'dono'::uuid, :'h_preview');
+select is((get_calendar_sync_overview(:'ws'::uuid)->>'othersFailing')::int, 2,
+  'equipe: leitura em dia mas envio ao Google falho ainda conta (mesmo critério do cartão pessoal)');
 reset role;
 
 -- 9) Conexão desconectada não aparece

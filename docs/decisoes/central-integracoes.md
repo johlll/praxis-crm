@@ -45,6 +45,8 @@ nunca "não conectado" — e o outro cartão continua. No log entram só o cart�
     sincronização.
   - *Falha na sincronização* (vermelho, sem o aviso de erro de consulta): a última tentativa falhou depois do último
     sucesso, ou há compromissos com envio ao Google falho, incerto ou pedindo atenção.
+  - Owner/admin também vê "Equipe: N conexões com falha na sincronização", contadas pelo **mesmo critério** do
+    cartão pessoal (falha de leitura ou de envio ao Google), só o número, sem nomes.
 - **Última sincronização** só aparece quando há registro confiável: `calendar_sync_state.last_run_at`, gravado
   pelo Praxis apenas no fim de uma leitura completa bem-sucedida (o sucesso também apaga o erro anterior). Sem
   registro, o cartão diz "Ainda não há sincronização concluída registrada" e não inventa data.
