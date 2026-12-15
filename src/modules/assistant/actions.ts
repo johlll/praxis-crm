@@ -14,7 +14,8 @@ import { parseDashboardFilters } from "@/modules/dashboard/schema";
 import { scheduleAutomationRun } from "@/modules/automations/run";
 import { issueCardTicket, verifyCardTicket } from "@/server/assistant/card-ticket";
 import { buildDiagnosis } from "./diagnosis";
-import { simulatedInterpreter, type AssistantInterpreter } from "./interpreter";
+import { chooseInterpreter, interpreterInfo } from "@/server/assistant/interpreter-choice";
+import type { InterpreterProposal } from "./interpreter";
 import {
   ASSISTANT_OPERATIONS,
   askAssistantSchema,
@@ -32,17 +33,17 @@ import type { AssistantBlock, AssistantReply, ConfirmResult, RegistrationDraft }
  * escritório vem sempre da sessão, nunca da mensagem.
  */
 
-const interpreter: AssistantInterpreter = simulatedInterpreter;
-const interpreterInfo = { id: interpreter.id, simulated: interpreter.simulated };
-
 const HELP =
   "Por enquanto eu faço duas coisas: mostro o que precisa da sua atenção hoje e cadastro uma pessoa com um caso. Experimente “O que precisa da minha atenção hoje?” ou “Cadastre Ana Ribeiro para um caso de regularização de imóvel”.";
 const NOTHING_SAVED = "Nada foi gravado.";
+const MODEL_UNAVAILABLE = "Não consegui interpretar sua mensagem agora (o serviço de IA não respondeu). Nada foi gravado. Tente de novo em instantes.";
+const MODEL_LIMIT =
+  "O limite diário de mensagens interpretadas por IA deste escritório foi atingido. Nada foi gravado. Volte a tentar amanhã ou fale com quem administra o Praxis.";
 
 const reply = (blocks: AssistantBlock[], pending: RegistrationDraft | null = null): AssistantReply => ({
   blocks,
   pending,
-  interpreter: interpreterInfo,
+  interpreter: interpreterInfo(),
 });
 
 const canRegister = (ctx: MembershipContext) =>
@@ -68,6 +69,14 @@ async function legalAreasOf(workspaceId: string): Promise<string[]> {
     // Só serve para preferir a grafia do escritório; sem ela, vale a sugestão da interpretação.
     return [];
   }
+}
+
+/** Reserva uma chamada ao modelo pago no limite diário do escritório (contado no banco). */
+async function reserveModelCall(workspaceId: string, dailyLimit: number): Promise<boolean> {
+  const supabase = await createServerSupabaseClient();
+  const { data, error } = await supabase.rpc("assistant_reserve_model_call", { p_workspace_id: workspaceId, p_daily_limit: dailyLimit });
+  if (error) throw new DataLoadError("o limite diário do Assistente", error);
+  return data === true;
 }
 
 async function findMatches(workspaceId: string, draft: RegistrationDraft, phone: string | null, email: string | null) {
@@ -131,14 +140,25 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
   if ("blocks" in s) return reply(s.blocks);
   const { ctx } = s;
 
-  let proposal = interpreter.interpret(text, { pending, legalAreas: [] });
-  if (proposal.operation === "propose_client_registration") {
-    proposal = interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
+  const interpreter = chooseInterpreter((dailyLimit) => reserveModelCall(ctx.workspaceId, dailyLimit));
+  let proposal: InterpreterProposal;
+  if (interpreter.simulated) {
+    // Simulação (grátis): só busca as áreas do escritório quando o pedido é de cadastro.
+    proposal = await interpreter.interpret(text, { pending, legalAreas: [] });
+    if (proposal.operation === "propose_client_registration") {
+      proposal = await interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
+    }
+  } else {
+    // Modelo pago: contexto mínimo montado ANTES e uma única chamada por mensagem.
+    proposal = await interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
   }
 
-  if (proposal.operation === null || !isAssistantOperation(proposal.operation)) {
+  if (proposal.operation === null) {
+    if (proposal.reason === "unavailable") return reply([{ type: "error", text: MODEL_UNAVAILABLE }], pending);
+    if (proposal.reason === "limit") return reply([{ type: "error", text: MODEL_LIMIT }], pending);
     return reply([{ type: "text", text: HELP }], pending);
   }
+  if (!isAssistantOperation(proposal.operation)) return reply([{ type: "text", text: HELP }], pending);
 
   const operation = ASSISTANT_OPERATIONS[proposal.operation];
   const params = operation.params.safeParse(proposal.params);

@@ -6,8 +6,9 @@ import type { RegistrationDraft } from "./types";
  * Intérprete do Assistente: lê a mensagem e PROPÕE uma operação da lista explícita
  * (operations.ts), com parâmetros. Nunca consulta nem grava: o servidor valida e executa.
  *
- * Neste ciclo só existe a SIMULAÇÃO abaixo, por regras fixas de texto. Nenhum provedor de IA é chamado.
- * Um adaptador real entra depois implementando a mesma interface, sem mudar quem executa.
+ * Há dois: a SIMULAÇÃO abaixo, por regras fixas de texto, e o adaptador da OpenAI
+ * (src/server/assistant/openai-interpreter.ts), que só é usado quando o ambiente o liga de forma explícita.
+ * Os dois implementam a mesma interface; quem executa não muda.
  */
 export type InterpreterContext = {
   /** Rascunho de cadastro aberto, esperando o que falta. */
@@ -23,12 +24,13 @@ export type InterpreterProposal =
       /** Pedido novo de cadastro: começa do zero em vez de completar o rascunho aberto. */
       fresh?: boolean;
     }
-  | { operation: null; reason: "unknown" };
+  | { operation: null; reason: "unknown" | "unavailable" | "limit" };
 
 export interface AssistantInterpreter {
   readonly id: string;
   readonly simulated: boolean;
-  interpret(text: string, context: InterpreterContext): InterpreterProposal;
+  /** Uma chamada por mensagem (no modelo pago, cada chamada custa). */
+  interpret(text: string, context: InterpreterContext): Promise<InterpreterProposal>;
 }
 
 const fold = (s: string) =>
@@ -125,7 +127,7 @@ function answerFor(text: string, pending: RegistrationDraft, legalAreas: readonl
 export const simulatedInterpreter: AssistantInterpreter = {
   id: "simulado-v1",
   simulated: true,
-  interpret(text, { pending, legalAreas }) {
+  async interpret(text, { pending, legalAreas }) {
     const folded = fold(text);
     if (pending && /^(?:cancel|desist|deixa pra la|esquece|nao quero)/.test(folded.trim())) {
       return { operation: "cancel_registration", params: {} };

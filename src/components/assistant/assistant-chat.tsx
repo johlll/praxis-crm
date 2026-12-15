@@ -29,12 +29,12 @@ const MOTION = "duration-300 ease-out motion-reduce:transition-none";
  *   Assistente, um pouco acima do meio (os espaços acima e abaixo crescem na proporção 2:3);
  * - conversa: as mensagens ocupam a área e o campo fica no rodapé.
  */
-export function AssistantChat({ firstName }: { firstName: string }) {
+export function AssistantChat({ firstName, simulated: initialSimulated = true }: { firstName: string; simulated?: boolean }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pending, setPending] = useState<RegistrationDraft | null>(null);
   const [text, setText] = useState("");
   const [sending, startSending] = useTransition();
-  const [simulated, setSimulated] = useState(true);
+  const [simulated, setSimulated] = useState(initialSimulated);
   const scroller = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const hintId = useId();
