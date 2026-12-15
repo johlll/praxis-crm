@@ -1,7 +1,7 @@
 # Conversas + IA — extrator de propostas de status
 
-Migrations: `20261130120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador),
-`20261130130000_conversas_extrator_contexto.sql` (leitura do contexto) e `20261201120000_conversas_extrator_lote.sql`
+Migrations: `20261215120000_conversas_aplicador_alvo_estavel.sql` (correção de concorrência do aplicador),
+`20261215130000_conversas_extrator_contexto.sql` (leitura do contexto) e `20261215140000_conversas_extrator_lote.sql`
 (reserva do lote antes da chamada ao modelo). Todas aditivas; **só valem depois de aplicadas no hospedado**, com
 autorização. Dependem do aplicador (`20261125120000`, #365) e do horário de origem
 (`20261124120000`, #358), já publicados.
@@ -27,7 +27,7 @@ Com o aplicador esperando a trilha:
 Na primeira rodada, a trilha ficou presa por outra proposta do aplicador recusada depois da trava (caminho real,
 sem mudar a versão).
 
-**Correção** (`20261130120000`, mesma função e assinatura, só acrescenta as travas): tudo o que decide o alvo é
+**Correção** (`20261215120000`, mesma função e assinatura, só acrescenta as travas): tudo o que decide o alvo é
 **travado antes de ser lido e antes da trava da trilha**, e fica travado até a gravação:
 
 | O que pode mudar o alvo | Trava do aplicador | Efeito no escritor |
@@ -253,7 +253,7 @@ confere que a mensagem passa nessa conferência **se e somente se** alguma propo
 ### Uma chamada por lote (reserva no Praxis, antes da chamada)
 
 A proteção contra chamadas repetidas fica **no Praxis**, antes da chamada, sem depender da deduplicação do Inngest
-(que não vale para funções com agrupamento). Migration `20261201120000_conversas_extrator_lote.sql`, módulo
+(que não vale para funções com agrupamento). Migration `20261215140000_conversas_extrator_lote.sql`, módulo
 `guard.ts`.
 
 **Lote** = a conversa + a **mensagem mais recente que pode servir de evidência** (a última da conferência acima).

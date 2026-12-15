@@ -1,5 +1,5 @@
 /**
- * Conversas + IA — aplicador: alvo estável até a gravação (20261130120000). A prova de comportamento é a
+ * Conversas + IA — aplicador: alvo estável até a gravação (20261215120000). A prova de comportamento é a
  * concorrência real (scripts/aplicador-concurrency-check.sh, cenários 7 e 8); aqui, a forma da correção.
  */
 import { readdirSync, readFileSync } from "node:fs";
@@ -11,7 +11,7 @@ import { applyStatusTrackAutomation } from "@/server/status-automation/apply";
 
 const root = resolve(__dirname, "..", "..");
 const read = (p: string) => readFileSync(resolve(root, p), "utf8").split("\r").join("");
-const FILE = "20261130120000_conversas_aplicador_alvo_estavel.sql";
+const FILE = "20261215120000_conversas_aplicador_alvo_estavel.sql";
 const fix = read(`supabase/migrations/${FILE}`);
 const published = read("supabase/migrations/20261125120000_conversas_aplicador_automatico.sql");
 const body = (sql: string) => {

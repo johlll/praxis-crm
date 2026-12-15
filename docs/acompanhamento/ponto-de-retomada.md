@@ -158,9 +158,9 @@ pelos caminhos reais do CRM, no banco local com dados fictícios.
   HEAD atual e o CI dele estão na própria PR. Depois de qualquer novo merge na `main`, reconferir base, conflitos
   e CI.
 - **Não mesclada.** Migrations **não aplicadas** no hospedado, renumeradas em 30/11 para depois da última
-  publicada (`20261128120000`), na mesma ordem: `20261130120000_conversas_aplicador_alvo_estavel.sql` e
-  `20261130130000_conversas_extrator_contexto.sql` (antes `20261126120000` e `20261126130000`). O teste de banco do
-  extrator passou a `65_conversas_extrator_contexto`. Em 01/12 entrou a terceira, `20261201120000_conversas_extrator_lote.sql`
+  publicada (`20261128120000`), na mesma ordem: `20261215120000_conversas_aplicador_alvo_estavel.sql` e
+  `20261215130000_conversas_extrator_contexto.sql` (antes `20261126120000` e `20261126130000`). O teste de banco do
+  extrator passou a `65_conversas_extrator_contexto`. Em 01/12 entrou a terceira, `20261215140000_conversas_extrator_lote.sql`
   (reserva do lote; pgTAP `66_conversas_extrator_lote` e `scripts/extrator-lote-concurrency-check.sh`), também não
   aplicada. Não modificar migrations já publicadas; se outra migration
   for publicada antes destas, renumerar de novo.
