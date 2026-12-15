@@ -57,21 +57,31 @@ o portão do aplicador.
   faltantes do rascunho, nunca os valores) e chama o modelo uma vez. A simulação continua com as duas passagens
   gratuitas. A **confirmação** do cartão não chama o modelo.
 - **Saída com esquema fechado** (`strict: true`): operação (`diagnose_attention`, `propose_client_registration`,
-  `cancel_registration` ou `none`), `fresh` e os cinco campos do rascunho (texto ou nulo). O servidor confere de
-  novo a operação, os parâmetros, a sessão e as permissões, como com a simulação; pedido fora da lista vira a ajuda.
+  `cancel_registration`, `multiple` ou `none`), `fresh` e os cinco campos do rascunho (texto ou nulo). O servidor
+  confere de novo a operação, os parâmetros, a sessão e as permissões, como com a simulação; pedido fora da lista
+  vira a ajuda.
+- **Pedidos ambíguos e compostos.** Duas coisas na mesma mensagem (`multiple`, por exemplo consultar o dia E
+  cadastrar) → o Assistente pede um pedido de cada vez, sem escolher por ele e sem gravar. Resposta vaga ("pode
+  ser", "ok") com cadastro aberto → mantém o rascunho e repete o que falta. `fresh: true` só para cadastro novo
+  explícito, extraindo apenas o que aquela mensagem diz (sem misturar duas pessoas).
 - **Custo.** Antes de cada chamada, o servidor reserva uma no limite diário do escritório
   (`public.assistant_reserve_model_call`, migration `20261214120000`, contagem atômica por escritório e dia UTC,
-  sem conteúdo). No limite, a reserva é recusada e o modelo **não** é chamado ("O limite diário… foi atingido").
+  sem conteúdo). A reserva é **exclusiva do servidor** (EXECUTE só para `service_role`, cliente próprio em
+  `src/server/assistant/admin-supabase.ts`): um membro com sessão não gasta a cota fora do Assistente nem escolhe
+  o limite; o servidor envia o escritório e a pessoa da sessão validada, e o banco confere que ela é membro ativo. No limite, a reserva é recusada e o modelo **não** é chamado ("O limite diário… foi atingido").
   Teto de saída de 600 tokens. O teto de gasto do painel da OpenAI pode demorar a refletir o consumo: por isso a
   conta própria.
 - **Falhas** (rede, 15 s sem resposta, HTTP, recusa do modelo, resposta incompleta ou fora do esquema) viram
   "Não consegui interpretar sua mensagem agora… Nada foi gravado", mantendo o rascunho aberto.
+- **Medição sem conteúdo.** A cada chamada, uma linha no log do servidor (`evento: assistente_modelo`) com modelo,
+  tempo, tokens informados pela API e a categoria do resultado (`ok:<operação>`, `limit`, `unavailable:<motivo>`).
+  Nunca a mensagem, o rascunho ou a resposta do modelo.
 - **Privacidade.** `store: false` (a resposta não fica guardada para consulta posterior na OpenAI; não é o mesmo
   que retenção zero). O escritório e os identificadores nunca vão no pedido. Piloto só com dados fictícios, no
   Preview isolado.
 - Provas: `tests/unit/assistente-openai.test.ts` (pedido, leitura, falhas, limite, escolha pelo ambiente, uma
   chamada por mensagem no servidor) e `supabase/tests/database/68_assistente_limite_modelo.test.sql`; 20 reservas
-  simultâneas com limite 5 aceitam exatamente 5 (prova local com conexões reais).
+  simultâneas com limite 5 aceitam exatamente 5 (prova local com conexões reais, como `service_role`).
 
 ## Diagnóstico ("O que precisa da minha atenção hoje?")
 

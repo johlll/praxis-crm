@@ -24,7 +24,7 @@ export type InterpreterProposal =
       /** Pedido novo de cadastro: começa do zero em vez de completar o rascunho aberto. */
       fresh?: boolean;
     }
-  | { operation: null; reason: "unknown" | "unavailable" | "limit" };
+  | { operation: null; reason: "unknown" | "unavailable" | "limit" | "multiple" };
 
 export interface AssistantInterpreter {
   readonly id: string;

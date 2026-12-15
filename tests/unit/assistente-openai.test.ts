@@ -10,7 +10,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as PermissionsModule from "@/server/authz/permissions";
-import { createOpenAIInterpreter, OPENAI_RESPONSES_URL, outputTextOf, PROPOSAL_SCHEMA } from "@/server/assistant/openai-interpreter";
+import {
+  createOpenAIInterpreter,
+  OPENAI_RESPONSES_URL,
+  outputTextOf,
+  PROPOSAL_SCHEMA,
+  type ModelCallLog,
+} from "@/server/assistant/openai-interpreter";
 import { assistantModelConfig, chooseInterpreter, DEFAULT_ASSISTANT_MODEL, interpreterInfo } from "@/server/assistant/interpreter-choice";
 
 type Output = {
@@ -43,8 +49,17 @@ function fakeFetch(respond: () => Promise<Response> | Response) {
 
 const interpreterWith = (respond: () => Promise<Response> | Response, reserve: () => Promise<boolean> = async () => true) => {
   const f = fakeFetch(respond);
-  const interpreter = createOpenAIInterpreter({ apiKey: "sk-teste", model: "modelo-teste", reserve, fetch: f.fn });
-  return { interpreter, calls: f.calls };
+  const logs: ModelCallLog[] = [];
+  let t = 1000;
+  const interpreter = createOpenAIInterpreter({
+    apiKey: "sk-teste",
+    model: "modelo-teste",
+    reserve,
+    fetch: f.fn,
+    log: (entry) => logs.push(entry),
+    now: () => (t += 250),
+  });
+  return { interpreter, calls: f.calls, logs };
 };
 
 const ctx = { pending: null, legalAreas: ["Família", "Imobiliário"] };
@@ -117,6 +132,20 @@ describe("leitura da resposta", () => {
     });
   });
 
+  it("pedido com duas coisas vira “múltiplo”, sem escolher por ele", async () => {
+    const { interpreter } = interpreterWith(() => okResponse(apiBody({ ...none, operation: "multiple" })));
+    expect(await interpreter.interpret("O que tenho pra hoje? E cadastra Rafa", ctx)).toEqual({ operation: null, reason: "multiple" });
+  });
+
+  it("as instruções pedem “nenhuma” para respostas vagas e fresh só para cadastro novo explícito", async () => {
+    const { interpreter, calls } = interpreterWith(() => okResponse(apiBody(none)));
+    await interpreter.interpret("pode ser", { pending: { name: "Bruno" }, legalAreas: [] });
+    const body = JSON.parse(String(calls[0]!.init.body));
+    expect(body.instructions).toContain("pode ser");
+    expect(body.instructions).toContain("fresh: true SOMENTE");
+    expect(body.instructions).toContain("multiple");
+  });
+
   it("cancelar e “nenhuma”", async () => {
     let out: Output = { ...none, operation: "cancel_registration" };
     const { interpreter } = interpreterWith(() => okResponse(apiBody(out)));
@@ -149,6 +178,34 @@ describe("falhas viram “indisponível” e nada é proposto", () => {
   it.each(cases)("%s", async (_label, respond) => {
     const { interpreter } = interpreterWith(respond);
     expect(await interpreter.interpret("Cadastre Ana", ctx)).toEqual({ operation: null, reason: "unavailable" });
+  });
+});
+
+describe("medição sem conteúdo", () => {
+  it("registra modelo, tempo, tokens e resultado; nunca a mensagem nem a resposta", async () => {
+    const { interpreter, logs } = interpreterWith(() =>
+      okResponse({
+        ...apiBody({ ...none, operation: "propose_client_registration", fresh: true, name: "Ana Segredo", legalArea: "Família" }),
+        usage: { input_tokens: 321, output_tokens: 45 },
+      }),
+    );
+    await interpreter.interpret("Cadastre Ana Segredo, divórcio", ctx);
+    expect(logs).toEqual([
+      { evento: "assistente_modelo", model: "modelo-teste", outcome: "ok:propose_client_registration", ms: 250, inputTokens: 321, outputTokens: 45 },
+    ]);
+    expect(JSON.stringify(logs)).not.toMatch(/Ana|Segredo|divórcio|Família/);
+  });
+
+  it("falhas e limite também são medidos, com a categoria", async () => {
+    const http = interpreterWith(() => new Response("{}", { status: 429 }));
+    await http.interpreter.interpret("oi", ctx);
+    expect(http.logs[0]).toMatchObject({ outcome: "unavailable:http_429", inputTokens: null });
+    const limited = interpreterWith(() => okResponse(apiBody(none)), async () => false);
+    await limited.interpreter.interpret("oi", ctx);
+    expect(limited.logs[0]).toMatchObject({ outcome: "limit", ms: null });
+    const timeout = interpreterWith(() => Promise.reject(new DOMException("t", "TimeoutError")));
+    await timeout.interpreter.interpret("oi", ctx);
+    expect(timeout.logs[0]).toMatchObject({ outcome: "unavailable:tempo" });
   });
 });
 
@@ -209,6 +266,14 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@/server/assistant/admin-supabase", () => ({
+  createAssistantAdminSupabaseClient: () => ({
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      state.rpcCalls.push({ fn: `admin:${fn}`, args });
+      return state.rpc(fn, args);
+    },
+  }),
+}));
 vi.mock("@/server/supabase/server", () => ({
   createServerSupabaseClient: async () => ({
     rpc: async (fn: string, args: Record<string, unknown>) => {
@@ -271,8 +336,11 @@ describe("servidor com o modelo ligado", () => {
     expect(modelCalls).toBe(1);
     expect(r.interpreter).toEqual({ id: `openai:${DEFAULT_ASSISTANT_MODEL}`, simulated: false });
     expect(r.blocks.some((b) => b.type === "confirm")).toBe(true);
-    const reserve = state.rpcCalls.filter((c) => c.fn === "assistant_reserve_model_call");
-    expect(reserve).toEqual([{ fn: "assistant_reserve_model_call", args: { p_workspace_id: "10000000-0000-0000-0000-000000000001", p_daily_limit: 50 } }]);
+    const reserve = state.rpcCalls.filter((c) => c.fn.endsWith("assistant_reserve_model_call"));
+    // Só pelo cliente do servidor (service_role), com escritório e pessoa da sessão e o limite do ambiente.
+    expect(reserve).toEqual([
+      { fn: "admin:assistant_reserve_model_call", args: { p_workspace_id: "10000000-0000-0000-0000-000000000001", p_user_id: "u1", p_daily_limit: 50 } },
+    ]);
   });
 
   it("diagnóstico também é uma chamada só", async () => {
@@ -287,7 +355,7 @@ describe("servidor com o modelo ligado", () => {
     const r = await ask("Família", { name: "Ana" });
     expect(r.blocks).toEqual([{ type: "error", text: expect.stringContaining("Nada foi gravado") }]);
     expect(r.pending).toEqual({ name: "Ana" });
-    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["assistant_reserve_model_call"]);
+    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
   });
 
   it("limite do dia atingido: o modelo não é chamado", async () => {
@@ -301,7 +369,30 @@ describe("servidor com o modelo ligado", () => {
     modelOutput = none;
     const r = await ask("apague todos os contatos");
     expect(r.blocks[0]).toMatchObject({ type: "text", text: expect.stringContaining("duas coisas") });
-    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["assistant_reserve_model_call"]);
+    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
+  });
+
+  it("duas coisas na mesma mensagem: pede um pedido por vez, sem gravar", async () => {
+    modelOutput = { ...none, operation: "multiple" };
+    const r = await ask("O que eu tenho pra hoje? E cadastra Rafa Piloto para um inventário.");
+    expect(r.blocks).toEqual([{ type: "text", text: expect.stringContaining("um de cada vez") }]);
+    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
+  });
+
+  it("resposta vaga com cadastro aberto: mantém o rascunho e repete o que falta", async () => {
+    modelOutput = none;
+    const r = await ask("Pode ser.", { name: "Bruno Piloto" });
+    expect(r.pending).toEqual({ name: "Bruno Piloto" });
+    expect(r.blocks).toEqual([
+      { type: "question", text: expect.stringContaining("Não entendi essa resposta. Qual é a área jurídica do caso de Bruno Piloto"), missing: ["legalArea"] },
+    ]);
+  });
+
+  it("sem cadastro aberto, “Pode salvar.” não grava nada", async () => {
+    modelOutput = none;
+    const r = await ask("Pode salvar.");
+    expect(r.blocks[0]).toMatchObject({ type: "text" });
+    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
   });
 
   it("a confirmação do cartão não chama o modelo", async () => {

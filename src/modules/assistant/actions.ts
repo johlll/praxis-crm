@@ -14,6 +14,7 @@ import { parseDashboardFilters } from "@/modules/dashboard/schema";
 import { scheduleAutomationRun } from "@/modules/automations/run";
 import { issueCardTicket, verifyCardTicket } from "@/server/assistant/card-ticket";
 import { buildDiagnosis } from "./diagnosis";
+import { createAssistantAdminSupabaseClient } from "@/server/assistant/admin-supabase";
 import { chooseInterpreter, interpreterInfo } from "@/server/assistant/interpreter-choice";
 import type { InterpreterProposal } from "./interpreter";
 import {
@@ -37,6 +38,8 @@ const HELP =
   "Por enquanto eu faço duas coisas: mostro o que precisa da sua atenção hoje e cadastro uma pessoa com um caso. Experimente “O que precisa da minha atenção hoje?” ou “Cadastre Ana Ribeiro para um caso de regularização de imóvel”.";
 const NOTHING_SAVED = "Nada foi gravado.";
 const MODEL_UNAVAILABLE = "Não consegui interpretar sua mensagem agora (o serviço de IA não respondeu). Nada foi gravado. Tente de novo em instantes.";
+const MULTIPLE =
+  "Você pediu mais de uma coisa na mesma mensagem. Para eu não misturar os pedidos, mande um de cada vez: por exemplo, primeiro “O que precisa da minha atenção hoje?” e depois o cadastro. Nada foi gravado.";
 const MODEL_LIMIT =
   "O limite diário de mensagens interpretadas por IA deste escritório foi atingido. Nada foi gravado. Volte a tentar amanhã ou fale com quem administra o Praxis.";
 
@@ -71,10 +74,17 @@ async function legalAreasOf(workspaceId: string): Promise<string[]> {
   }
 }
 
-/** Reserva uma chamada ao modelo pago no limite diário do escritório (contado no banco). */
-async function reserveModelCall(workspaceId: string, dailyLimit: number): Promise<boolean> {
-  const supabase = await createServerSupabaseClient();
-  const { data, error } = await supabase.rpc("assistant_reserve_model_call", { p_workspace_id: workspaceId, p_daily_limit: dailyLimit });
+/**
+ * Reserva uma chamada ao modelo pago no limite diário do escritório (contado no banco). Só o servidor reserva
+ * (service_role), com o escritório e a pessoa da sessão já validada e o limite da configuração do ambiente.
+ */
+async function reserveModelCall(ctx: MembershipContext, dailyLimit: number): Promise<boolean> {
+  const supabase = createAssistantAdminSupabaseClient();
+  const { data, error } = await supabase.rpc("assistant_reserve_model_call", {
+    p_workspace_id: ctx.workspaceId,
+    p_user_id: ctx.userId,
+    p_daily_limit: dailyLimit,
+  });
   if (error) throw new DataLoadError("o limite diário do Assistente", error);
   return data === true;
 }
@@ -140,7 +150,7 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
   if ("blocks" in s) return reply(s.blocks);
   const { ctx } = s;
 
-  const interpreter = chooseInterpreter((dailyLimit) => reserveModelCall(ctx.workspaceId, dailyLimit));
+  const interpreter = chooseInterpreter((dailyLimit) => reserveModelCall(ctx, dailyLimit));
   let proposal: InterpreterProposal;
   if (interpreter.simulated) {
     // Simulação (grátis): só busca as áreas do escritório quando o pedido é de cadastro.
@@ -156,6 +166,12 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
   if (proposal.operation === null) {
     if (proposal.reason === "unavailable") return reply([{ type: "error", text: MODEL_UNAVAILABLE }], pending);
     if (proposal.reason === "limit") return reply([{ type: "error", text: MODEL_LIMIT }], pending);
+    if (proposal.reason === "multiple") return reply([{ type: "text", text: MULTIPLE }], pending);
+    // Com cadastro aberto, uma resposta que não traz dado ("pode ser") mantém o rascunho e repete o que falta.
+    const stillMissing = pending ? missingFields(pending) : [];
+    if (pending && stillMissing.length > 0) {
+      return reply([{ type: "question", text: `Não entendi essa resposta. ${questionFor(stillMissing, pending)}`, missing: stillMissing }], pending);
+    }
     return reply([{ type: "text", text: HELP }], pending);
   }
   if (!isAssistantOperation(proposal.operation)) return reply([{ type: "text", text: HELP }], pending);

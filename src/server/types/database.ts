@@ -6097,7 +6097,11 @@ export type Database = {
         Returns: Json
       }
       assistant_reserve_model_call: {
-        Args: { p_daily_limit: number; p_workspace_id: string }
+        Args: {
+          p_daily_limit: number
+          p_user_id: string
+          p_workspace_id: string
+        }
         Returns: boolean
       }
       begin_calendar_channel: {
