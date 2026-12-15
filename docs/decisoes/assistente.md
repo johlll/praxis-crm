@@ -43,8 +43,54 @@ o portão do aplicador.
   encerrado com "O escritório ativo mudou…" e nada é gravado, nem no escritório antigo nem no novo; se o
   comprovante é de outra pessoa, de outra chave ou foi alterado, também é recusado. A chave de assinatura é
   derivada do segredo do cookie de escritório ativo, com rótulo próprio (sem configuração nova).
-- Um adaptador de IA real entra depois implementando a mesma interface (`AssistantInterpreter`), sem mudar quem
-  valida e executa. Conexão com provedor, custos e dados reais ficam para etapa própria.
+- O adaptador da OpenAI implementa a mesma interface (`AssistantInterpreter`), sem mudar quem valida e executa.
+  Ver "Modelo real (OpenAI)" abaixo.
+
+## Modelo real (OpenAI)
+
+- **Desligado por padrão.** Só liga com escolha explícita e completa, lida em `src/server/assistant/interpreter-choice.ts`:
+  `ASSISTANT_INTERPRETER=openai` **e** `OPENAI_API_KEY` (só servidor). Em **Production** exige ainda
+  `ASSISTANT_ALLOW_PRODUCTION=true`, decisão separada do João. Faltando qualquer peça, vale a simulação, sem custo.
+  Opcionais: `ASSISTANT_OPENAI_MODEL` (padrão `gpt-6-luna`) e `ASSISTANT_DAILY_CALL_LIMIT` (padrão 50, teto 1000).
+- **Uma chamada por mensagem** (`src/server/assistant/openai-interpreter.ts`, Responses API): o servidor monta o
+  contexto mínimo **antes** (a mensagem, as áreas jurídicas do escritório e só os NOMES dos campos já preenchidos e
+  faltantes do rascunho, nunca os valores) e chama o modelo uma vez. A simulação continua com as duas passagens
+  gratuitas. A **confirmação** do cartão não chama o modelo.
+- **Saída com esquema fechado** (`strict: true`): operação (`diagnose_attention`, `propose_client_registration`,
+  `cancel_registration`, `multiple` ou `none`), `fresh` e os cinco campos do rascunho (texto ou nulo). O servidor
+  confere de novo a operação, os parâmetros, a sessão e as permissões, como com a simulação; pedido fora da lista
+  vira a ajuda.
+- **Pedidos ambíguos e compostos.** Duas coisas na mesma mensagem (`multiple`, por exemplo consultar o dia E
+  cadastrar) → o Assistente pede um pedido de cada vez, sem escolher por ele e sem gravar. Resposta vaga ("pode
+  ser", "ok") com cadastro aberto → mantém o rascunho e repete o que falta. `fresh: true` só para cadastro novo
+  explícito, extraindo apenas o que aquela mensagem diz (sem misturar duas pessoas).
+- **Pedido fora do escopo** (`unsupported`, por exemplo "marque o caso como ganho"): recusa específica ("Ainda não
+  consigo marcar casos como ganhos pelo Assistente. Nada foi alterado."). Com cadastro aberto, o rascunho é
+  mantido e o que falta é lembrado. A ação vem do modelo como texto curto de uma linha (até 80 caracteres), exibido
+  dentro da frase fixa do servidor.
+- **Duplicidade antecipada.** Enquanto ainda falta a área, se já há nome e telefone ou e-mail válidos, o servidor
+  usa a mesma consulta de duplicidades (mesma normalização e permissões). Só uma coincidência **exata** de telefone
+  ou e-mail antecipa o aviso ("Encontrei um contato que pode ser a mesma pessoa… Você decide no cartão"), junto com
+  a pergunta. Nome igual ou parecido não antecipa. Se a consulta falhar, segue só a pergunta. A decisão e as
+  verificações continuam no cartão, como antes.
+- **Custo.** Antes de cada chamada, o servidor reserva uma no limite diário do escritório
+  (`public.assistant_reserve_model_call`, migration `20261214120000`, contagem atômica por escritório e dia UTC,
+  sem conteúdo). A reserva é **exclusiva do servidor** (EXECUTE só para `service_role`, cliente próprio em
+  `src/server/assistant/admin-supabase.ts`): um membro com sessão não gasta a cota fora do Assistente nem escolhe
+  o limite; o servidor envia o escritório e a pessoa da sessão validada, e o banco confere que ela é membro ativo. No limite, a reserva é recusada e o modelo **não** é chamado ("O limite diário… foi atingido").
+  Teto de saída de 600 tokens. O teto de gasto do painel da OpenAI pode demorar a refletir o consumo: por isso a
+  conta própria.
+- **Falhas** (rede, 15 s sem resposta, HTTP, recusa do modelo, resposta incompleta ou fora do esquema) viram
+  "Não consegui interpretar sua mensagem agora… Nada foi gravado", mantendo o rascunho aberto.
+- **Medição sem conteúdo.** A cada chamada, uma linha no log do servidor (`evento: assistente_modelo`) com modelo,
+  tempo, tokens informados pela API e a categoria do resultado (`ok:<operação>`, `limit`, `unavailable:<motivo>`).
+  Nunca a mensagem, o rascunho ou a resposta do modelo.
+- **Privacidade.** `store: false` (a resposta não fica guardada para consulta posterior na OpenAI; não é o mesmo
+  que retenção zero). O escritório e os identificadores nunca vão no pedido. Piloto só com dados fictícios, no
+  Preview isolado.
+- Provas: `tests/unit/assistente-openai.test.ts` (pedido, leitura, falhas, limite, escolha pelo ambiente, uma
+  chamada por mensagem no servidor) e `supabase/tests/database/68_assistente_limite_modelo.test.sql`; 20 reservas
+  simultâneas com limite 5 aceitam exatamente 5 (prova local com conexões reais, como `service_role`).
 
 ## Diagnóstico ("O que precisa da minha atenção hoje?")
 
@@ -109,6 +155,6 @@ botão vira "Confirmar de novo": se ele já existir, volta o mesmo cadastro, sem
 
 ## Fora desta versão
 
-- Provedor de IA, histórico de conversas, outras operações, edição de registros existentes.
+- Histórico de conversas, outras operações, edição de registros existentes.
 - Migration `20261128120000_assistente_cadastro.sql` **não aplicada** no hospedado. Sem ela, o diagnóstico funciona
   e o cadastro mostra a falha do servidor sem gravar nada.
