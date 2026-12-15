@@ -11,8 +11,8 @@ por conta; nada na Vitória muda).
 - Fechada por padrão. Sem configuração, **nenhum** envio real sai.
 - `WHATSAPP_SEND_ALLOWLIST`: números E.164 separados por vírgula. Só eles recebem mensagens.
 - Item inválido é ignorado e **nunca** alarga a lista (`*`, `all`, número parcial ou formatado não valem).
-- `WHATSAPP_SEND_OPEN=true` (valor exato) libera qualquer destinatário. É decisão do João, tomada depois dos
-  testes; não faz parte desta entrega.
+- Não existe opção de "liberar todos". Abrir o envio a qualquer destinatário será uma mudança de código
+  própria, decidida pelo João depois dos testes.
 - Vale só para provedores com rede (YCloud). O simulado não envia nada a ninguém.
 - A leitura das mensagens que chegam não depende desta lista.
 
@@ -34,8 +34,15 @@ por conta; nada na Vitória muda).
 - número fora da lista (texto e template): recusado sem rede;
 - número na lista (com espaços e itens inválidos ao redor): envia uma vez;
 - itens parecidos ou curingas não liberam;
-- só `WHATSAPP_SEND_OPEN=true` exato abre;
+- variáveis de abertura (`WHATSAPP_SEND_OPEN` e afins) não alargam a lista;
 - a recusa não expõe o número;
 - estático: barreira antes da chave e da chamada; nenhum outro chamador.
 
 Prova contrária: com a barreira desligada, 4 desses testes falham.
+
+## O que esta lista NÃO resolve (revisão de 15/12)
+
+- O envio YCloud em Production continua fechado pelo portão do banco (`whatsapp_enable_channel_send`); esta
+  lista é uma barreira a mais, não uma liberação.
+- A lista não confirma que a Vitória pausou naquela conversa. Enviar pelo número oficial, mesmo só ao João,
+  exige uma decisão própria sobre a passagem entre Vitória e Praxis.

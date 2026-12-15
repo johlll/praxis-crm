@@ -448,7 +448,7 @@ describe("fluxo do CRM com canal YCloud", () => {
     vi.stubEnv("WHATSAPP_ENV_SIGNING_KEY", "chave-de-teste-b3-whatsapp-0123456789");
     vi.stubEnv("WHATSAPP_PROVIDER", "ycloud");
     // Estes cenários provam o adaptador; a lista de permitidos tem o próprio teste (whatsapp-envio-permitidos).
-    vi.stubEnv("WHATSAPP_SEND_OPEN", "true");
+    vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", PHONE);
     fetchSpy.mockReset();
     fetchSpy.mockImplementation(async () => json(200, okBody({ id: "ycmsg0001" })));
     vi.stubGlobal("fetch", fetchSpy);
@@ -490,10 +490,6 @@ describe("fluxo do CRM com canal YCloud", () => {
   });
 
   describe("lista de permitidos do envio real (fechada por padrão)", () => {
-    beforeEach(() => {
-      vi.stubEnv("WHATSAPP_SEND_OPEN", "");
-    });
-
     it("sem configuração nada sai: recusada antes da chave e da rede", async () => {
       vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
       const result = await humanText();
@@ -525,21 +521,14 @@ describe("fluxo do CRM com canal YCloud", () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it("só o valor exato \"true\" abre para todos", async () => {
-      for (const v of ["1", "TRUE", "sim", "yes"]) {
+    it("não existe \"liberar todos\": variáveis de abertura não alargam a lista", async () => {
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
+      for (const v of ["true", "1", "TRUE", "sim"]) {
         vi.stubEnv("WHATSAPP_SEND_OPEN", v);
-        vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
         rows.clear();
         expect(await humanText()).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
       }
       expect(fetchSpy).not.toHaveBeenCalled();
-    });
-
-    it("WHATSAPP_SEND_OPEN=true abre para qualquer número (decisão explícita)", async () => {
-      vi.stubEnv("WHATSAPP_SEND_OPEN", "true");
-      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
-      expect(await humanText()).toMatchObject({ state: "accepted" });
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
     it("estático: a orquestração é o ÚNICO ponto que chama o envio do provedor, e a lista vem antes da chave", () => {
