@@ -11,9 +11,11 @@
  * canal sem envio, provedor trocado, nenhum segredo/telefone/conteúdo fora do
  * lugar).
  */
+import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { toUserMessage } from "@/lib/errors";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({ rpc: vi.fn() }));
@@ -445,6 +447,8 @@ describe("fluxo do CRM com canal YCloud", () => {
     vi.stubEnv("VERCEL_ENV", "preview");
     vi.stubEnv("WHATSAPP_ENV_SIGNING_KEY", "chave-de-teste-b3-whatsapp-0123456789");
     vi.stubEnv("WHATSAPP_PROVIDER", "ycloud");
+    // Estes cenários provam o adaptador; a lista de permitidos tem o próprio teste (whatsapp-envio-permitidos).
+    vi.stubEnv("WHATSAPP_SEND_OPEN", "true");
     fetchSpy.mockReset();
     fetchSpy.mockImplementation(async () => json(200, okBody({ id: "ycmsg0001" })));
     vi.stubGlobal("fetch", fetchSpy);
@@ -483,6 +487,79 @@ describe("fluxo do CRM com canal YCloud", () => {
     expect(credentialRequests).toEqual([{ p_channel_id: CHANNEL, p_workspace_id: WS, p_provider: "ycloud", p_routing_key: ROUTING, p_purpose: "api_key" }]);
     expect(forbiddenCalls).toEqual([]);
     expect(JSON.stringify(result)).not.toContain(API_KEY);
+  });
+
+  describe("lista de permitidos do envio real (fechada por padrão)", () => {
+    beforeEach(() => {
+      vi.stubEnv("WHATSAPP_SEND_OPEN", "");
+    });
+
+    it("sem configuração nada sai: recusada antes da chave e da rede", async () => {
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
+      const result = await humanText();
+      expect(result).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(credentialRequests).toEqual([]);
+    });
+
+    it("número fora da lista: recusado, sem rede (texto e template)", async () => {
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "+5519999990000");
+      expect(await humanText()).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
+      context.window_open = false;
+      expect(await humanTemplate("63000000-0000-0000-0000-000000000901")).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("número na lista: segue o fluxo normal, uma chamada", async () => {
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", ` +5519999990000 , ${PHONE},lixo,+0123`);
+      expect(await humanText()).toMatchObject({ state: "accepted" });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("item inválido nunca alarga a lista; parecido não basta", async () => {
+      for (const list of ["*", "all", "true", PHONE.slice(0, -1), `${PHONE}0`, PHONE.slice(1), "+55 11 90000-1111"]) {
+        vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", list);
+        rows.clear();
+        expect(await humanText()).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("só o valor exato \"true\" abre para todos", async () => {
+      for (const v of ["1", "TRUE", "sim", "yes"]) {
+        vi.stubEnv("WHATSAPP_SEND_OPEN", v);
+        vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
+        rows.clear();
+        expect(await humanText()).toMatchObject({ state: "rejected", errorCode: "recipient_not_allowed" });
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("WHATSAPP_SEND_OPEN=true abre para qualquer número (decisão explícita)", async () => {
+      vi.stubEnv("WHATSAPP_SEND_OPEN", "true");
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
+      expect(await humanText()).toMatchObject({ state: "accepted" });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("estático: a orquestração é o ÚNICO ponto que chama o envio do provedor, e a lista vem antes da chave", () => {
+      const outbound = readFileSync(resolve(import.meta.dirname, "../../src/server/whatsapp/outbound.ts"), "utf8");
+      const gate = outbound.indexOf("isRecipientAllowed(recipientPolicyFromEnv(), begin.recipientPhone)");
+      expect(gate).toBeGreaterThan(0);
+      expect(gate).toBeLessThan(outbound.indexOf("adminReadWhatsAppSendCredential({"));
+      expect(gate).toBeLessThan(outbound.indexOf("adapter.sendText("));
+      const sendersOutsideProvider = execSync("git grep -lE \"\\.send(Text|Template)\\(\" -- src", { encoding: "utf8" })
+        .split(/\r?\n/)
+        .filter((f) => f && !f.startsWith("src/server/whatsapp/provider/"));
+      expect(sendersOutsideProvider).toEqual(["src/server/whatsapp/outbound.ts"]);
+    });
+
+    it("a recusa vira texto claro para a equipe e não expõe o número", async () => {
+      vi.stubEnv("WHATSAPP_SEND_ALLOWLIST", "");
+      const result = await humanText();
+      expect(JSON.stringify(result)).not.toContain(PHONE);
+      expect(toUserMessage({ message: "recipient_not_allowed" })).toMatch(/só envia mensagens para os números liberados/);
+    });
   });
 
   it("template utility aprovado fora da janela: uma chamada com nome, idioma e parâmetros do CRM", async () => {

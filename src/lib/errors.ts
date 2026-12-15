@@ -162,6 +162,7 @@ const KNOWN_ERROR_MESSAGES: Record<string, string> = {
   channel_not_active: "O canal de WhatsApp está pausado ou desativado — reative-o antes de enviar.",
   send_disabled: "O envio está desligado neste canal. Peça a um administrador para ligá-lo.",
   recipient_unavailable: "Esta conversa não tem um número de telefone para receber a mensagem.",
+  recipient_not_allowed: "Envio bloqueado: por enquanto o Praxis só envia mensagens para os números liberados para teste. Nada foi enviado.",
   window_closed: "A janela de 24 horas desta conversa está fechada. Só é possível enviar um template aprovado.",
   invalid_message_body: "Digite uma mensagem (até 4.096 caracteres).",
   invalid_message_kind: "Só é possível enviar texto ou template.",

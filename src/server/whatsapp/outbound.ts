@@ -9,6 +9,7 @@ import {
   type ReserveContent,
   type WhatsAppSendContext,
 } from "@/server/whatsapp/admin/outbound";
+import { isRecipientAllowed, RECIPIENT_NOT_ALLOWED, recipientPolicyFromEnv } from "@/server/whatsapp/send-allowlist";
 import { adminReadWhatsAppSendCredential } from "@/server/whatsapp/admin/channels";
 import { whatsappContactIdentity, type SendResult } from "@/server/whatsapp/provider/contract";
 import { resolveWhatsAppProvider } from "@/server/whatsapp/provider";
@@ -107,6 +108,10 @@ export async function sendWhatsAppHumanMessage(params: HumanSendParams): Promise
   const recipient = whatsappContactIdentity({ phoneE164: begin.recipientPhone });
   if (adapter.kind !== begin.provider || !recipient) {
     outcome = { outcome: "rejected", errorCode: "recipient_unavailable" };
+  } else if (adapter.kind !== "simulated" && !isRecipientAllowed(recipientPolicyFromEnv(), begin.recipientPhone)) {
+    // Lista de permitidos do envio real (fechada por padrão): recusada antes
+    // da credencial e da rede; nada sai.
+    outcome = { outcome: "rejected", errorCode: RECIPIENT_NOT_ALLOWED };
   } else if (begin.content.kind === "text" ? !capabilities.sendText : !capabilities.sendTemplate) {
     outcome = { outcome: "rejected", errorCode: "send_unsupported" };
   } else if (begin.content.kind === "template" && !isApprovedUtilityTemplate(context, begin.content)) {
