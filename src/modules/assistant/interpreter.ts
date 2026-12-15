@@ -24,7 +24,12 @@ export type InterpreterProposal =
       /** Pedido novo de cadastro: começa do zero em vez de completar o rascunho aberto. */
       fresh?: boolean;
     }
-  | { operation: null; reason: "unknown" | "unavailable" | "limit" | "multiple" };
+  | {
+      operation: null;
+      reason: "unknown" | "unavailable" | "limit" | "multiple" | "unsupported";
+      /** Só em "unsupported": o que a pessoa pediu, em poucas palavras ("marcar casos como ganhos"). */
+      action?: string;
+    };
 
 export interface AssistantInterpreter {
   readonly id: string;

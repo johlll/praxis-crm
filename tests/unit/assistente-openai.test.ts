@@ -27,9 +27,19 @@ type Output = {
   summary: string | null;
   phone: string | null;
   email: string | null;
+  unsupportedAction: string | null;
 };
 
-const none: Output = { operation: "none", fresh: false, name: null, legalArea: null, summary: null, phone: null, email: null };
+const none: Output = {
+  operation: "none",
+  fresh: false,
+  name: null,
+  legalArea: null,
+  summary: null,
+  phone: null,
+  email: null,
+  unsupportedAction: null,
+};
 
 const apiBody = (output: unknown, status = "completed") => ({
   status,
@@ -112,6 +122,7 @@ describe("leitura da resposta", () => {
           summary: "Regularização de imóvel",
           phone: null,
           email: "",
+          unsupportedAction: null,
         }),
       ),
     );
@@ -144,6 +155,19 @@ describe("leitura da resposta", () => {
     expect(body.instructions).toContain("pode ser");
     expect(body.instructions).toContain("fresh: true SOMENTE");
     expect(body.instructions).toContain("multiple");
+  });
+
+  it("pedido explícito fora da lista vira “unsupported”, com a ação em uma linha curta", async () => {
+    const { interpreter } = interpreterWith(() =>
+      okResponse(apiBody({ ...none, operation: "unsupported", unsupportedAction: "  marcar \"casos\"\ncomo ganhos  " })),
+    );
+    expect(await interpreter.interpret("Marque o caso da Marina como ganho.", ctx)).toEqual({
+      operation: null,
+      reason: "unsupported",
+      action: "marcar casos como ganhos",
+    });
+    const semAcao = interpreterWith(() => okResponse(apiBody({ ...none, operation: "unsupported" })));
+    expect(await semAcao.interpreter.interpret("apague tudo", ctx)).toEqual({ operation: null, reason: "unsupported" });
   });
 
   it("cancelar e “nenhuma”", async () => {
@@ -393,6 +417,89 @@ describe("servidor com o modelo ligado", () => {
     const r = await ask("Pode salvar.");
     expect(r.blocks[0]).toMatchObject({ type: "text" });
     expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
+  });
+
+  it("pedido fora do escopo com cadastro aberto: recusa específica, rascunho mantido e o que falta lembrado", async () => {
+    modelOutput = { ...none, operation: "unsupported", unsupportedAction: "marcar casos como ganhos" };
+    const r = await ask("Marque o caso da Marina como ganho.", { name: "Marina Piloto", summary: "Revisão de contrato" });
+    expect(r.pending).toEqual({ name: "Marina Piloto", summary: "Revisão de contrato" });
+    expect(r.blocks).toEqual([
+      {
+        type: "question",
+        text: expect.stringMatching(/^Ainda não consigo marcar casos como ganhos pelo Assistente\. Nada foi alterado\. O cadastro em andamento continua aberto: Qual é a área jurídica/),
+        missing: ["legalArea"],
+      },
+    ]);
+    expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
+  });
+
+  it("pedido fora do escopo sem cadastro aberto: recusa específica e o que o Assistente faz", async () => {
+    modelOutput = { ...none, operation: "unsupported", unsupportedAction: "marcar casos como ganhos" };
+    const r = await ask("Marque o caso da Marina como ganho.");
+    expect(r.blocks).toEqual([{ type: "text", text: expect.stringContaining("Ainda não consigo marcar casos como ganhos pelo Assistente") }]);
+  });
+
+  describe("duplicidade antecipada (falta a área)", () => {
+    const marina = { ...none, operation: "propose_client_registration", fresh: true, name: "Marina Piloto", summary: "Revisão de contrato", email: "Marina.Piloto@Example.com" };
+    const matchRow = (signals: string[]) => ({ data: [{ contact_id: "c0000000-0000-4000-8000-000000000001", name: "Marina Piloto", signals }], error: null });
+
+    it("e-mail igual: avisa junto com a pergunta da área, sem gravar; a consulta usa o e-mail normalizado", async () => {
+      modelOutput = marina;
+      state.rpc = (fn) => {
+        if (fn === "assistant_reserve_model_call") return { data: true, error: null };
+        if (fn === "assistant_find_contact_matches") return matchRow(["email", "same_name"]);
+        return { data: null, error: null };
+      };
+      const r = await ask("Cadastre Marina Piloto, Marina.Piloto@Example.com, para uma revisão de contrato.");
+      expect(r.blocks).toEqual([
+        { type: "text", text: "Encontrei um contato que pode ser a mesma pessoa: Marina Piloto (mesmo e-mail, nome igual). Você decide no cartão, antes de gravar." },
+        { type: "question", text: expect.stringContaining("Qual é a área jurídica"), missing: ["legalArea"] },
+      ]);
+      const find = state.rpcCalls.find((c) => c.fn === "assistant_find_contact_matches");
+      expect(find?.args).toMatchObject({ p_workspace_id: "10000000-0000-0000-0000-000000000001", p_email: "marina.piloto@example.com" });
+      expect(state.rpcCalls.map((c) => c.fn)).not.toContain("assistant_register_client");
+    });
+
+    it("só nome igual ou parecido não antecipa aviso", async () => {
+      modelOutput = marina;
+      state.rpc = (fn) => {
+        if (fn === "assistant_reserve_model_call") return { data: true, error: null };
+        if (fn === "assistant_find_contact_matches") return matchRow(["same_name", "similar_name"]);
+        return { data: null, error: null };
+      };
+      const r = await ask("Cadastre Marina Piloto, marina@outro.com, revisão de contrato");
+      expect(r.blocks).toEqual([{ type: "question", text: expect.stringContaining("Qual é a área jurídica"), missing: ["legalArea"] }]);
+    });
+
+    it("sem telefone nem e-mail, nem consulta", async () => {
+      modelOutput = { ...marina, email: null };
+      await ask("Cadastre Marina Piloto para uma revisão de contrato");
+      expect(state.rpcCalls.map((c) => c.fn)).toEqual(["admin:assistant_reserve_model_call"]);
+    });
+
+    it("falha na consulta: segue só com a pergunta", async () => {
+      modelOutput = marina;
+      state.rpc = (fn) => {
+        if (fn === "assistant_reserve_model_call") return { data: true, error: null };
+        if (fn === "assistant_find_contact_matches") return { data: null, error: { message: "rede", code: "XX000" } };
+        return { data: null, error: null };
+      };
+      const r = await ask("Cadastre Marina Piloto, marina.piloto@example.com, revisão de contrato");
+      expect(r.blocks).toEqual([{ type: "question", text: expect.stringContaining("Qual é a área jurídica"), missing: ["legalArea"] }]);
+      expect(r.pending).toMatchObject({ name: "Marina Piloto" });
+    });
+
+    it("decisão posterior continua no cartão: com a área, mostra a escolha de duplicidade", async () => {
+      modelOutput = { ...none, operation: "propose_client_registration", legalArea: "Empresarial" };
+      state.rpc = (fn) => {
+        if (fn === "assistant_reserve_model_call") return { data: true, error: null };
+        if (fn === "assistant_find_contact_matches") return matchRow(["email"]);
+        return { data: null, error: null };
+      };
+      const r = await ask("Empresarial", { name: "Marina Piloto", summary: "Revisão de contrato", email: "marina.piloto@example.com" });
+      expect(r.blocks.map((b) => b.type)).toEqual(["text", "duplicate"]);
+      expect(state.rpcCalls.map((c) => c.fn)).not.toContain("assistant_register_client");
+    });
   });
 
   it("a confirmação do cartão não chama o modelo", async () => {

@@ -64,6 +64,15 @@ o portão do aplicador.
   cadastrar) → o Assistente pede um pedido de cada vez, sem escolher por ele e sem gravar. Resposta vaga ("pode
   ser", "ok") com cadastro aberto → mantém o rascunho e repete o que falta. `fresh: true` só para cadastro novo
   explícito, extraindo apenas o que aquela mensagem diz (sem misturar duas pessoas).
+- **Pedido fora do escopo** (`unsupported`, por exemplo "marque o caso como ganho"): recusa específica ("Ainda não
+  consigo marcar casos como ganhos pelo Assistente. Nada foi alterado."). Com cadastro aberto, o rascunho é
+  mantido e o que falta é lembrado. A ação vem do modelo como texto curto de uma linha (até 80 caracteres), exibido
+  dentro da frase fixa do servidor.
+- **Duplicidade antecipada.** Enquanto ainda falta a área, se já há nome e telefone ou e-mail válidos, o servidor
+  usa a mesma consulta de duplicidades (mesma normalização e permissões). Só uma coincidência **exata** de telefone
+  ou e-mail antecipa o aviso ("Encontrei um contato que pode ser a mesma pessoa… Você decide no cartão"), junto com
+  a pergunta. Nome igual ou parecido não antecipa. Se a consulta falhar, segue só a pergunta. A decisão e as
+  verificações continuam no cartão, como antes.
 - **Custo.** Antes de cada chamada, o servidor reserva uma no limite diário do escritório
   (`public.assistant_reserve_model_call`, migration `20261214120000`, contagem atômica por escritório e dia UTC,
   sem conteúdo). A reserva é **exclusiva do servidor** (EXECUTE só para `service_role`, cliente próprio em

@@ -49,14 +49,21 @@ export type ModelCallLog = {
 
 const defaultLog = (entry: ModelCallLog) => console.info(JSON.stringify(entry));
 
-const OPERATIONS = ["diagnose_attention", "propose_client_registration", "cancel_registration", "multiple", "none"] as const;
+const OPERATIONS = [
+  "diagnose_attention",
+  "propose_client_registration",
+  "cancel_registration",
+  "multiple",
+  "unsupported",
+  "none",
+] as const;
 
 const nullableString = { type: ["string", "null"] } as const;
 
 export const PROPOSAL_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["operation", "fresh", "name", "legalArea", "summary", "phone", "email"],
+  required: ["operation", "fresh", "name", "legalArea", "summary", "phone", "email", "unsupportedAction"],
   properties: {
     operation: { type: "string", enum: OPERATIONS },
     fresh: { type: "boolean" },
@@ -65,6 +72,7 @@ export const PROPOSAL_SCHEMA = {
     summary: nullableString,
     phone: nullableString,
     email: nullableString,
+    unsupportedAction: nullableString,
   },
 } as const;
 
@@ -76,9 +84,10 @@ Operações:
 - propose_client_registration: a pessoa quer cadastrar ou registrar uma pessoa, cliente ou caso; OU há um cadastro em andamento e a mensagem responde ao que falta.
 - cancel_registration: há um cadastro em andamento e a pessoa quer cancelar, desistir ou esquecer.
 - multiple: a mensagem pede DUAS ou mais coisas diferentes ao mesmo tempo (por exemplo, consultar o dia E cadastrar alguém). Não escolha por ela.
-- none: qualquer outra coisa, inclusive pedidos de operações que ainda não existem (marcar ganho, apagar, editar, enviar) e respostas vagas como "pode ser", "ok", "sim", "pode salvar" ou "beleza", que não trazem dado nenhum.
+- unsupported: um pedido EXPLÍCITO de uma ação do CRM que não está nesta lista (marcar caso como ganho ou perdido, apagar, editar, enviar mensagem, agendar, mover etapa…). Preencha unsupportedAction com a ação em poucas palavras, no infinitivo e em minúsculas (ex.: "marcar casos como ganhos").
+- none: qualquer outra coisa, inclusive respostas vagas como "pode ser", "ok", "sim", "pode salvar" ou "beleza", que não trazem dado nenhum, e assuntos fora do CRM.
 
-Campos (só para propose_client_registration; nas outras operações, todos null e fresh=false):
+Campos (só para propose_client_registration; nas outras operações, todos null e fresh=false; unsupportedAction só em unsupported, senão null):
 - name: nome da pessoa, exatamente como escrito. Nunca invente.
 - legalArea: área jurídica. Se a mensagem indicar o assunto, escolha a área; prefira a grafia de uma das áreas do escritório quando corresponder. Exemplos: Imobiliário, Família, Trabalhista, Previdenciário, Tributário, Empresarial, Consumidor, Criminal.
 - summary: assunto do caso em poucas palavras, começando com maiúscula, sem telefone ou e-mail.
@@ -112,6 +121,7 @@ type ModelOutput = {
   summary: string | null;
   phone: string | null;
   email: string | null;
+  unsupportedAction: string | null;
 };
 
 function isModelOutput(value: unknown): value is ModelOutput {
@@ -126,7 +136,8 @@ function isModelOutput(value: unknown): value is ModelOutput {
     str(v.legalArea) &&
     str(v.summary) &&
     str(v.phone) &&
-    str(v.email)
+    str(v.email) &&
+    str(v.unsupportedAction)
   );
 }
 
@@ -153,6 +164,11 @@ export function outputTextOf(body: unknown): string | null {
 export function proposalFromOutput(output: ModelOutput): InterpreterProposal {
   if (output.operation === "none") return { operation: null, reason: "unknown" };
   if (output.operation === "multiple") return { operation: null, reason: "multiple" };
+  if (output.operation === "unsupported") {
+    // Só texto curto de uma linha, exibido entre aspas tipográficas na frase fixa do servidor.
+    const action = output.unsupportedAction?.replace(/[\s"“”]+/g, " ").trim().slice(0, 80);
+    return { operation: null, reason: "unsupported", ...(action ? { action } : {}) };
+  }
   if (output.operation !== "propose_client_registration") return { operation: output.operation, params: {} };
   const params: RegistrationDraft = {};
   for (const key of ["name", "legalArea", "summary", "phone", "email"] as const) {

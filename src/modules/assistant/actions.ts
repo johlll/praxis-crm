@@ -25,7 +25,7 @@ import {
   mergeDraft,
   missingFields,
 } from "./operations";
-import { mapMatches, questionFor, validateRegistration } from "./registration";
+import { contactKeys, EXACT_CONTACT_REASONS, mapMatches, questionFor, validateRegistration } from "./registration";
 import type { AssistantBlock, AssistantReply, ConfirmResult, RegistrationDraft } from "./types";
 
 /**
@@ -101,6 +101,36 @@ async function findMatches(workspaceId: string, draft: RegistrationDraft, phone:
   return mapMatches(data);
 }
 
+/**
+ * Aviso ANTECIPADO de possível duplicidade, enquanto ainda falta a área: só com nome conhecido e coincidência
+ * EXATA de telefone ou e-mail (mesma consulta, normalização e permissões do cadastro). Nome parecido não
+ * antecipa nada. A decisão continua no cartão. Se a consulta falhar, segue só com a pergunta.
+ */
+async function earlyDuplicateNotice(
+  ctx: MembershipContext,
+  draft: RegistrationDraft,
+  missing: string[],
+): Promise<AssistantBlock[]> {
+  if (missing.includes("name")) return [];
+  const keys = contactKeys(ctx.workspaceId, draft);
+  if (!keys) return [];
+  let matches;
+  try {
+    matches = await findMatches(ctx.workspaceId, draft, keys.phone, keys.email);
+  } catch {
+    return [];
+  }
+  const exact = matches.filter((m) => m.reasons.some((r) => (EXACT_CONTACT_REASONS as readonly string[]).includes(r)));
+  if (exact.length === 0) return [];
+  const who = exact.map((m) => `${m.name} (${m.reasons.join(", ")})`).join("; ");
+  return [
+    {
+      type: "text",
+      text: `Encontrei ${exact.length === 1 ? "um contato que pode ser a mesma pessoa" : "contatos que podem ser a mesma pessoa"}: ${who}. Você decide no cartão, antes de gravar.`,
+    },
+  ];
+}
+
 /** Rascunho completo: procura duplicidade e, sem nenhuma, mostra o cartão para confirmar. */
 async function proposalFor(ctx: MembershipContext, draft: RegistrationDraft): Promise<AssistantReply> {
   const valid = validateRegistration(ctx.workspaceId, draft);
@@ -167,6 +197,16 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
     if (proposal.reason === "unavailable") return reply([{ type: "error", text: MODEL_UNAVAILABLE }], pending);
     if (proposal.reason === "limit") return reply([{ type: "error", text: MODEL_LIMIT }], pending);
     if (proposal.reason === "multiple") return reply([{ type: "text", text: MULTIPLE }], pending);
+    if (proposal.reason === "unsupported") {
+      const missingNow = pending ? missingFields(pending) : [];
+      const head = proposal.action
+        ? `Ainda não consigo ${proposal.action} pelo Assistente. Nada foi alterado.`
+        : "Isso eu ainda não faço pelo Assistente. Nada foi alterado.";
+      if (pending && missingNow.length > 0) {
+        return reply([{ type: "question", text: `${head} O cadastro em andamento continua aberto: ${questionFor(missingNow, pending)}`, missing: missingNow }], pending);
+      }
+      return reply([{ type: "text", text: `${head} Por enquanto eu mostro o que precisa da sua atenção hoje e cadastro uma pessoa com um caso.` }], pending);
+    }
     // Com cadastro aberto, uma resposta que não traz dado ("pode ser") mantém o rascunho e repete o que falta.
     const stillMissing = pending ? missingFields(pending) : [];
     if (pending && stillMissing.length > 0) {
@@ -196,7 +236,10 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
       if (!canRegister(ctx)) return reply([{ type: "denied", text: deniedText(ctx) }]);
       const draft = mergeDraft(proposal.fresh ? null : pending, params.data as RegistrationDraft);
       const missing = missingFields(draft);
-      if (missing.length > 0) return reply([{ type: "question", text: questionFor(missing, draft), missing }], draft);
+      if (missing.length > 0) {
+        const notice = await earlyDuplicateNotice(ctx, draft, missing);
+        return reply([...notice, { type: "question", text: questionFor(missing, draft), missing }], draft);
+      }
       return proposalFor(ctx, draft);
     }
   }
