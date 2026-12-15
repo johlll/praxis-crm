@@ -303,6 +303,13 @@ jobs:
         # fecha no fim; roda antes dos passos que recriam o banco local.
         run: bash scripts/aplicador-concurrency-check.sh
 
+      - name: Extrator — reserva do lote sob concorrência real
+        # Uma chamada ao modelo por lote: a mesma reserva pedida por execuções simultâneas (uma segura, a outra
+        # espera; três juntas), a reentrega de mensagem já absorvida enquanto o lote mais novo é reservado e o lote
+        # liberado pedido de novo por duas execuções — sempre uma única reserva. Ver
+        # scripts/extrator-lote-concurrency-check.sh. Workspace próprio; não usa o portão do aplicador.
+        run: bash scripts/extrator-lote-concurrency-check.sh
+
       - name: Instalar cliente PostgreSQL 17 e age (backup — B6c)
         # Mesmas versões fixas do modelo de backup (docs/backup/modelo-repositorio-privado):
         # cliente PostgreSQL 17 do PGDG e age 1.3.2 conferido por SHA-256.

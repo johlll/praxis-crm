@@ -4205,6 +4205,73 @@ export type Database = {
           },
         ]
       }
+      status_extractor_batches: {
+        Row: {
+          candidate_count: number
+          claim_count: number
+          claimed_at: string
+          conversation_id: string
+          extractor_ref: string
+          finished_at: string | null
+          id: string
+          latest_message_created_at: string
+          latest_message_id: string
+          outcome: string | null
+          state: string
+          workspace_id: string
+        }
+        Insert: {
+          candidate_count: number
+          claim_count?: number
+          claimed_at?: string
+          conversation_id: string
+          extractor_ref: string
+          finished_at?: string | null
+          id?: string
+          latest_message_created_at: string
+          latest_message_id: string
+          outcome?: string | null
+          state: string
+          workspace_id: string
+        }
+        Update: {
+          candidate_count?: number
+          claim_count?: number
+          claimed_at?: string
+          conversation_id?: string
+          extractor_ref?: string
+          finished_at?: string | null
+          id?: string
+          latest_message_created_at?: string
+          latest_message_id?: string
+          outcome?: string | null
+          state?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "status_extractor_batches_conversation_fkey"
+            columns: ["workspace_id", "conversation_id"]
+            isOneToOne: false
+            referencedRelation: "conversations"
+            referencedColumns: ["workspace_id", "id"]
+          },
+          {
+            foreignKeyName: "status_extractor_batches_message_fkey"
+            columns: ["workspace_id", "latest_message_id"]
+            isOneToOne: false
+            referencedRelation: "messages"
+            referencedColumns: ["workspace_id", "id"]
+          },
+          {
+            foreignKeyName: "status_extractor_batches_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: false
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       status_track_automation_decision_evidence: {
         Row: {
           decision_id: string
@@ -6178,6 +6245,16 @@ export type Database = {
         Args: { p_limit?: number; p_lock_seconds?: number }
         Returns: Json
       }
+      claim_status_extraction_batch: {
+        Args: {
+          p_candidate_count: number
+          p_conversation_id: string
+          p_extractor_ref: string
+          p_latest_message_id: string
+          p_workspace_id: string
+        }
+        Returns: Json
+      }
       clear_contact_cpf_cnpj: {
         Args: { p_contact_id: string }
         Returns: undefined
@@ -6607,6 +6684,10 @@ export type Database = {
         }
         Returns: undefined
       }
+      finish_status_extraction_batch: {
+        Args: { p_batch_id: string; p_outcome: string; p_workspace_id: string }
+        Returns: Json
+      }
       flag_expiring_webhook_events: {
         Args: { p_days_before?: number; p_limit?: number }
         Returns: Json
@@ -6739,6 +6820,14 @@ export type Database = {
       }
       get_stage_requirements_status: {
         Args: { p_opportunity_id: string; p_to_stage_id: string }
+        Returns: Json
+      }
+      get_status_automation_context: {
+        Args: {
+          p_conversation_id: string
+          p_limit?: number
+          p_workspace_id: string
+        }
         Returns: Json
       }
       get_status_track: {
