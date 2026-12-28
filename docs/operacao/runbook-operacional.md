@@ -20,16 +20,14 @@ Atualizado em 13/11/2026. Ver também: `docs/decisoes/b6c-backup-restauracao.md`
 
 Estas quatro coisas **não estão resolvidas**. Ficam registradas aqui para ninguém assumir que estão cobertas.
 
-### 1. PDFs das propostas não estão protegidos pelo backup atual
+### 1. Documentos por caso ainda não entram no backup
 
-- O bucket `proposal-documents` (Supabase Storage) está **em uso** e fica **fora do backup lógico atual**. Os dados
-  da proposta e os metadados dos documentos voltam com o banco; **os arquivos PDF não**.
-- Uma proposta já aceita ou recusada não aceita PDF novo, então o arquivo enviado **não pode ser refeito**.
-- É uma **pendência obrigatória antes do uso real com documentos importantes**. Não é melhoria opcional.
-- A **rotina separada e gratuita** para o Storage (C5a.1) está **implementada, mas NÃO ativada**: o Storage continua
-  desprotegido até a ativação. Usará uma chave S3 dedicada ao backup, revogável e guardada só no repositório privado;
-  ela tem acesso total ao Storage, então vazamento exige revogar a chave na hora. A restauração real será validada
-  antes de remover o bloqueio de lançamento. Detalhes em `docs/decisoes/b6c-backup-restauracao.md`.
+- O bucket `proposal-documents` (PDFs das propostas) **está no backup desde 14/11/2026**, numa rotina separada e
+  gratuita, e a restauração dele num projeto Supabase novo foi **provada em 28/12/2026**
+  (`docs/operacao/restauracao-supabase-novo.md`). A chave S3 dedicada tem acesso total ao Storage: vazamento exige
+  revogar a chave na hora.
+- O bucket `case-documents` (documentos por caso) **não está no backup**. Hoje o recebimento está fechado, então ele
+  está vazio; **antes de abrir o recebimento**, ele precisa entrar na rotina de backup.
 - Até lá, o CRM não pode ser o único lugar onde um documento importante existe.
 
 ### 2. A11: a reconciliação não cumpre a frequência configurada
@@ -74,7 +72,7 @@ Estas quatro coisas **não estão resolvidas**. Ficam registradas aqui para ning
   não deve ser tratada como comprovada. Quando a execução das 06:17 UTC aparecer verde no Inngest pela primeira
   vez, avise o João para registrar.
 
-### 4. Backup: agendamento atrasa e a sessão do snapshot ficava órfã — correção PREPARADA, não ativada
+### 4. Backup: agendamento atrasa e a sessão do snapshot ficava órfã — correção ATIVA desde 14/11/2026
 
 - A janela de 13/11 às 07:30 UTC **não gerou execução**. A de 14/11 **rodou, mas às 14:22 UTC** (cerca de 6 h 52 min
   de atraso), com sucesso (2 min 28 s). O agendamento do GitHub funciona, mas **atrasa e pode descartar**: o RPO de
@@ -122,7 +120,8 @@ Faça depois das **04:45 de Brasília**, quando o backup do dia já deveria ter 
 ## O que verificar toda semana
 
 - **Backup:** há um artefato por dia nos últimos 7 dias, e o tamanho do pacote não mudou de forma brusca (hoje
-  fica perto de 0,6 MB). Todo **mês**, a restauração de teste descrita no runbook do backup.
+  fica perto de 0,6 MB). Todo **mês**, o ensaio de restauração num projeto descartável
+  (`docs/operacao/restauracao-supabase-novo.md`, "Ensaio periódico").
 - **CI:** o último CI da `main` está verde. A reconciliação da A11 segue com o bloqueio conhecido (frequência não
   cumprida, veja as pendências): anote se piorar ou se alguma execução ficar vermelha.
 - **Supabase:** o projeto não foi **pausado** e o uso de banco e armazenamento do plano gratuito está longe do

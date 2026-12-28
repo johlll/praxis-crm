@@ -1,10 +1,11 @@
 # B6c — backup lógico criptografado e restauração testável (plano Free, sem custo)
 
-Estado (atualizado em 14/11/2026): **backup criptografado ATIVADO.** O repositório privado de backups existe, os
-dois secrets estão cadastrados, o agendamento diário está ligado, o primeiro backup e a **restauração local real**
-foram aprovados, e a janela natural de 14/11 rodou (**com quase 7 horas de atraso**). **Correção de confiabilidade
-PREPARADA, NÃO ativada:** encerramento explícito da sessão que segura o snapshot e quatro janelas por dia com trava
-de 20 horas — veja "Confiabilidade do backup" abaixo e "Registro e pendências".
+Estado (atualizado em 28/12/2026): **backup criptografado ATIVO, do banco e do bucket `proposal-documents`.** O
+repositório privado recebeu em 14/11 (commit b3530f5, arquivos do merge c0b0bd1) a versão com a sessão do snapshot
+encerrada e **quatro janelas por dia com trava de 20 horas**; desde então sai um backup completo por dia (o último
+conferido, de 27/12, tinha 796 KB). O bucket `case-documents` **ainda não** entra no backup (o recebimento de
+arquivos segue fechado). **Restauração de emergência num projeto Supabase novo PROVADA em 28/12/2026** — veja
+"Restauração num projeto Supabase novo (C5)" abaixo e `docs/operacao/restauracao-supabase-novo.md`.
 
 ## O que existe e por quê
 
@@ -46,7 +47,9 @@ protegidos pelo backup ativo hoje. Isso é uma pendência obrigatória antes do 
 não uma melhoria opcional. A rotina separada e gratuita para o Storage está **implementada (C5a.1), mas NÃO
 ativada**: veja a próxima seção. **O Storage continua desprotegido até a ativação.**
 
-## Backup do Storage (C5a.1) — implementado, NÃO ativado
+## Backup do Storage (C5a.1) — ATIVO desde 14/11/2026 (só `proposal-documents`)
+
+O texto abaixo descreve a etapa de implementação, antes da ativação; ele fica como registro.
 
 Implementar não é ativar: nesta etapa só existem scripts, testes, o modelo de workflow e este texto. Nenhuma chave foi
 criada, nenhum secret foi cadastrado, nada foi copiado do Storage hospedado e o repositório privado não foi alterado.
@@ -91,7 +94,7 @@ criada, nenhum secret foi cadastrado, nada foi copiado do Storage hospedado e o 
   verdade num destino local** antes de remover o bloqueio de lançamento. Os PDFs nunca aparecem em log nem em
   artefato em texto claro.
 
-## Documentos por caso (`case-documents`) — preparado, NÃO ativado
+## Documentos por caso (`case-documents`) — preparado, NÃO ativado (continua assim em 28/12/2026)
 
 Os documentos anexados aos casos (docs/decisoes/conversas-documentos-caso.md) ficam no bucket privado
 `case-documents`. **Eles não estão protegidos pelo backup ativo.** Por isso o recebimento de arquivos nasce FECHADO
@@ -113,7 +116,9 @@ recuperação — **requisito obrigatório antes do primeiro upload real**.
   recuperação completa; backup incremental em artefatos temporários não é suficiente por si só.
 - **Cópias em backup:** um arquivo removido do caso continua nos pacotes já gerados até o fim da retenção deles.
 
-## Confiabilidade do backup: sessão do snapshot e agendamento — PREPARADO, NÃO ativado
+## Confiabilidade do backup: sessão do snapshot e agendamento — ATIVO desde 14/11/2026
+
+Ativado no repositório privado em 14/11/2026 (commit b3530f5). O texto abaixo registra o problema e a correção.
 
 Dois defeitos reais apareceram em 14/11/2026, **sem perda de dado**. A correção está no código e no modelo, mas
 **não foi copiada para o repositório privado nem confirmada por um backup natural**: até isso acontecer, o backup ativo
@@ -245,3 +250,36 @@ gratuito do GitHub (o consumo real **não** foi confirmado por API; a estimativa
 O agendamento do GitHub é de **melhor esforço**: pode atrasar ou descartar execuções sob carga e não avisa quando
 isso acontece. Por isso a conferência diária do artefato (ver `docs/operacao/runbook-operacional.md`) é parte do
 procedimento, não um extra.
+
+## Restauração num projeto Supabase novo (C5) — PROVADA em 28/12/2026
+
+A restauração local (`restore-db.sh`, `restore-storage.sh`) prova que o pacote é íntegro, mas recusa de propósito
+qualquer destino hospedado. Para o desastre real (projeto de Production perdido) existem dois scripts próprios,
+com o passo a passo em `docs/operacao/restauracao-supabase-novo.md`:
+
+- `scripts/backup/restore-supabase.sh` + `restore-supabase-prepare.sql`: banco e login;
+- `scripts/backup/restore-storage-supabase.sh`: arquivos, pela API REST do Storage.
+
+Três diferenças entre um projeto Supabase novo e o original, todas tratadas no preparo e provadas:
+
+1. **Permissões automáticas.** Um projeto novo dá ALL a `anon`, `authenticated` e `service_role` em toda tabela,
+   sequência e função que o papel `postgres` criar em `public`. O original as retirou, e o pacote não as desfaz.
+   Sem o preparo, a 1ª tentativa ficou com **712 permissões diferentes**: um usuário logado lia `leads` diretamente
+   (0 linhas, pela RLS) quando o original responde "permission denied". Com o preparo, sobram só 14 diferenças de
+   escrita (`postgres=arwdDxtm/postgres` explícito no original × padrão no restaurado, mesmo efeito: só o dono).
+2. **O pooler ignora opções de conexão.** `session_replication_role=replica` passado por `PGOPTIONS` não vale; na
+   1ª tentativa os gatilhos rodaram na carga e duplicaram linhas. O script põe o `set local` dentro de cada arquivo.
+3. **O schema `storage` não está no pacote.** Os dois buckets privados (`proposal-documents`, `case-documents`)
+   são recriados no preparo, com as mesmas configurações das migrations; não há policy em `storage.objects`.
+
+Prova de 28/12/2026 (backup de 27/12, run 52124626640), num projeto Free novo e descartável:
+
+- banco: `restauracao_supabase_validada: tabelas=96 linhas=1761 fks=266 constraints=788`, em 34 s;
+- login de uma conta de demonstração no projeto restaurado: mesmas respostas do original (4 workspaces, 69
+  contatos; `leads`, `opportunities` e `activities` com "permission denied" para acesso direto; nada sem login);
+- arquivos: `storage_supabase_restauracao_validada: bucket=proposal-documents objetos=20 bytes=91569`, cada
+  objeto baixado de volta com o SHA-256 do manifesto;
+- travas: destino = Production, URL de Production com confirmação de outro ref, sem `PRAXIS_PRODUCTION_REF`,
+  destino fora do Supabase, banco com dados e bucket com arquivos — todos recusados.
+
+O projeto descartável foi apagado depois da prova.
