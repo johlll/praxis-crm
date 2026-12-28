@@ -4272,26 +4272,34 @@ export type Database = {
           },
         ]
       }
-      status_extractor_read_gate: {
+      status_extractor_read_grants: {
         Row: {
-          activation_ref: string | null
-          enabled: boolean
-          enabled_at: string | null
-          singleton: boolean
+          activation_ref: string
+          enabled_at: string
+          expires_at: string
+          workspace_id: string
         }
         Insert: {
-          activation_ref?: string | null
-          enabled?: boolean
-          enabled_at?: string | null
-          singleton?: boolean
+          activation_ref: string
+          enabled_at?: string
+          expires_at: string
+          workspace_id: string
         }
         Update: {
-          activation_ref?: string | null
-          enabled?: boolean
-          enabled_at?: string | null
-          singleton?: boolean
+          activation_ref?: string
+          enabled_at?: string
+          expires_at?: string
+          workspace_id?: string
         }
-        Relationships: []
+        Relationships: [
+          {
+            foreignKeyName: "status_extractor_read_grants_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: true
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       status_track_automation_decision_evidence: {
         Row: {

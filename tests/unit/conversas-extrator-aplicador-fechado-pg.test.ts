@@ -9,7 +9,7 @@
  *   - `STATUS_EXTRACTOR_PG_MODULE`: pasta onde o pacote `pg` está instalado (o repositório não depende dele).
  * Tudo acontece numa única transação desfeita no fim: nada fica no banco.
  *
- * Cenário fictício, com o portão de LEITURA do extrator aberto e o portão do APLICADOR fechado:
+ * Cenário fictício, com a LEITURA do extrator autorizada para o escritório e o portão do APLICADOR fechado:
  *   1. conversa SEM vínculo (contato nenhum): o extrator propõe a situação do atendimento;
  *   2. conversa vinculada a um caso GANHO: o extrator propõe o atendimento e o andamento do caso.
  * Aceite: proposta válida (dry_run, nada recusado), ZERO chamadas ao aplicador e ZERO mudanças de estado (trilhas,
@@ -107,7 +107,11 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
     return row.id as string;
   }
 
-  /** Contagens de TUDO que o aplicador ou um vínculo mudaria (a reserva do lote fica de fora, de propósito). */
+  /**
+   * Retrato de TUDO que o aplicador ou um vínculo mudaria (a reserva do lote fica de fora, de propósito): contagens e,
+   * por trilha, a linha inteira (status de cada trilha, versão, pausa, marco humano, datas), além das linhas inteiras de
+   * casos, leads, contatos e conversas. Qualquer coluna que mude em qualquer trilha quebra a igualdade.
+   */
   const state = async () =>
     one(`select
       (select count(*) from public.status_tracks)::int as tracks,
@@ -120,7 +124,14 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
       (select count(*) from public.opportunities)::int as opportunities,
       (select count(*) from public.activities)::int as activities,
       (select string_agg(id || ':' || coalesce(contact_id::text, '-') || ':' || coalesce(lead_id::text, '-') || ':' || coalesce(opportunity_id::text, '-') || ':' || needs_link_review, ',' order by id)
-         from public.conversations) as links`);
+         from public.conversations) as links,
+      (select coalesce(json_agg(json_build_object('id', t.id, 'track', t.track, 'attendance_status', t.attendance_status,
+                 'case_progress_status', t.case_progress_status, 'version', t.version, 'row', t::text) order by t.id), '[]'::json)
+         from public.status_tracks t) as track_rows,
+      (select string_agg(o::text, E'\n' order by o.id) from public.opportunities o) as opportunity_rows,
+      (select string_agg(l::text, E'\n' order by l.id) from public.leads l) as lead_rows,
+      (select string_agg(c::text, E'\n' order by c.id) from public.contacts c) as contact_rows,
+      (select string_agg(c::text, E'\n' order by c.id) from public.conversations c) as conversation_rows`);
 
   /** Modelo SIMULADO: propõe a partir do conteúdo que o CRM montou (referências temporárias, nunca ids). */
   function fakeModel(proposalsFor: (refs: { lastText: string; lastOffice: string | null }) => unknown[], conversation: string): StatusExtractionModel {
@@ -146,7 +157,7 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
     await db.query("begin");
 
     // Portões: LEITURA do extrator aberta; APLICADOR fechado (como nasce).
-    await db.query("update public.status_extractor_read_gate set enabled = true, enabled_at = now(), activation_ref = 'aceite-local'");
+    await db.query("insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values ($1, 'aceite-local', now() + interval '1 day')", [WS]);
     expect((await one("select enabled from public.status_track_automation_gate where singleton")).enabled).toBe(false);
 
     const channel = (
@@ -173,6 +184,8 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
 
     // 1) Sem vínculo.
     unlinked = await conversation("+5541999996601", null, null);
+    // Trilha existente, por decisão HUMANA real (versão 1), ANTES das mensagens: o retrato compara linha a linha.
+    await asAna("select set_conversation_attendance_status($1::uuid, 'novo', 0) as r", [unlinked]);
     await clientMessage(unlinked, "text", "Olá, gostaria de falar com o escritório.");
 
     // 2) Vinculada a um caso ganho.
@@ -181,6 +194,14 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
     opportunity = (await asAna("select create_opportunity($1::uuid) as id", [lead])).id as string;
     await asAna("select win_opportunity($1::uuid, 0, 100000, 'fixed') as ok", [opportunity]);
     linked = await conversation("+5541999996602", contact, lead);
+    await asAna("select set_conversation_attendance_status($1::uuid, 'novo', 0) as r", [linked]);
+    await asAna("select set_opportunity_case_progress($1::uuid, 'em_analise', 0) as r", [opportunity]);
+    // As decisões humanas foram há 1 minuto (as mensagens fictícias têm horário de origem de 10 s atrás; uma decisão
+    // MAIS NOVA que elas as tornaria inelegíveis, como manda a #358). Só o marco é recuado; o resto da linha é real.
+    await db.query(
+      "update public.status_tracks set manual_decided_at = manual_decided_at - interval '1 minute' where conversation_id = any($1::uuid[]) or opportunity_id = $2",
+      [[unlinked, linked], opportunity],
+    );
     await officeMessage(linked, "Pode nos enviar os documentos do processo?");
     await clientMessage(linked, "text", "Bom dia, vou separar e envio.");
   });
@@ -217,7 +238,7 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
     expect(r.status).toBe("dry_run");
     if (r.status !== "dry_run") return;
     expect(r.rejected).toEqual([]);
-    expect(r.proposals).toEqual([expect.objectContaining({ workspaceId: WS, conversationId: unlinked, track: "attendance", toStatus: "aguardando_escritorio", opportunityId: null })]);
+    expect(r.proposals).toEqual([expect.objectContaining({ workspaceId: WS, conversationId: unlinked, track: "attendance", toStatus: "aguardando_escritorio", opportunityId: null, expectedVersion: 1 })]);
     expect(r.results).toEqual([]);
     expect(rpcCalls).not.toContain("apply_status_track_automation");
     expect(await state()).toEqual(before);
@@ -225,6 +246,14 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
 
   it("conversa vinculada a caso ganho: propostas válidas do atendimento e do caso, zero aplicador, zero mudança", async () => {
     const before = await state();
+    // O retrato não é vazio: as trilhas que as propostas miram existem (decisão humana, versão 1) e entram na
+    // comparação linha a linha (status, versão, pausa, marco humano, datas).
+    const tracks = before.track_rows as { track: string; attendance_status: string | null; case_progress_status: string | null; version: number }[];
+    expect(tracks.filter((t) => t.track !== "commercial_stage").map((t) => [t.track, t.attendance_status ?? t.case_progress_status, t.version]).sort()).toEqual([
+      ["attendance", "novo", 1],
+      ["attendance", "novo", 1],
+      ["case_progress", "em_analise", 1],
+    ]);
     rpcCalls.length = 0;
     const r = await runStatusExtraction({
       client,
@@ -244,7 +273,7 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
     expect(r.proposals).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ track: "attendance", conversationId: linked, opportunityId: null }),
-        expect.objectContaining({ track: "case_progress", conversationId: linked, opportunityId: opportunity, toStatus: "aguardando_documentos" }),
+        expect.objectContaining({ track: "case_progress", conversationId: linked, opportunityId: opportunity, toStatus: "aguardando_documentos", expectedVersion: 1 }),
       ]),
     );
     expect(rpcCalls).not.toContain("apply_status_track_automation");
@@ -272,8 +301,9 @@ describe.skipIf(!PG_URL || !PG_MODULE)("extrator propõe com o aplicador fechado
         { track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_ref: null, evidence: [{ message_ref: lastText, statement: "fact" }] },
       ], linked),
     });
-    expect(r.status).toBe("applied");
-    if (r.status !== "applied") return;
+    // Pedir para aplicar não é aplicar: o status diz que o portão do banco recusou tudo.
+    expect(r.status).toBe("apply_disabled");
+    if (r.status !== "apply_disabled") return;
     expect(r.results).toEqual([{ ok: false, code: "automation_disabled" }]);
     expect(await state()).toEqual(before);
   });

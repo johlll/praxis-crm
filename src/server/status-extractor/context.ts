@@ -6,7 +6,7 @@ import type { Database } from "@/server/types/database";
 
 /**
  * Contexto autorizado do extrator (docs/decisoes/conversas-extrator.md), lido pela função do banco
- * `get_status_automation_context` (só service_role, só com o portão de LEITURA do extrator aberto — independente do
+ * `get_status_automation_context` (só service_role, só para escritório com autorização de LEITURA vigente — independente do
  * portão do aplicador: o extrator lê e propõe com o aplicador fechado).
  *
  * O banco decide o que entra: só a conversa pedida, deste escritório; autor calculado pelo banco; texto cortado

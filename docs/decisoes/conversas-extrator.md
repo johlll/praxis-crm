@@ -55,9 +55,10 @@ sem mudar a versão).
 ### Desligado por padrão, em quatro camadas
 
 1. `STATUS_EXTRACTOR_ENABLED` diferente de `"true"` → não lê nada nem chama ninguém (`disabled`).
-2. Portão de **leitura** do extrator no banco (`status_extractor_read_gate`) fechado → o contexto é recusado
-   (`extractor_disabled` → `disabled`). É **separado** do portão do aplicador: o portão do aplicador aberto não abre a
-   leitura, e com a leitura aberta e o aplicador fechado o extrator lê e propõe sem que nada mude.
+2. Escritório sem autorização de **leitura** vigente no banco (`status_extractor_read_grants`: uma linha por
+   escritório, com validade de no máximo 30 dias) → o contexto é recusado (`extractor_disabled` → `disabled`). É
+   **separada** do portão do aplicador: o portão do aplicador aberto não abre a leitura, e com a leitura autorizada e
+   o aplicador fechado o extrator lê e propõe sem que nada mude.
 3. Sem modelo configurado → para antes de qualquer chamada (`no_model`). Nenhum provedor está implementado.
 4. Aplicar exige `STATUS_EXTRACTOR_APPLY_ENABLED = "true"`; sem isso, só devolve as propostas (`dry_run`, modo de
    observação). `observeOnly` força a observação qualquer que seja a variável — o job interno sempre a usa. Mesmo
@@ -307,7 +308,10 @@ esquema estrito (`persistedExtractionResultSchema`), só com campos controlados 
 - por proposta: trilha e mudança do esquema, `to_status` **só do catálogo** (`aguardando_escritorio`,
   `aguardando_cliente`, `aguardando_documentos`, `documentos_recebidos`), referências no formato do conteúdo enviado e
   existentes nele, ids em formato UUID, classificação do esquema, `outcome`, `reason` (código) e a chave;
-- com aplicação ligada (fora do job): só resultado, código e ids do aplicador.
+- com aplicação ligada (fora do job): só resultado, código e ids do aplicador. O `status` diz o que o banco **fez**,
+  não o que foi pedido: `applied` só se ao menos uma proposta foi aplicada; `apply_disabled` se o portão do aplicador
+  recusou todas (`automation_disabled`); `not_applied` se nenhuma foi aplicada (nenhuma selecionada, recusadas ou
+  erro).
 
 Qualquer valor fora disso descarta o relatório inteiro (`report_rejected`). Teste com resposta simulada que põe um
 trecho fictício de conversa em `to_status` do caso (curto e longo): a proposta é recusada com `not_in_catalog`, o
@@ -389,28 +393,30 @@ intervalo.
 Antes, `get_status_automation_context` só respondia com o **portão do aplicador** aberto: ler e gravar presos no
 mesmo interruptor. Agora (migration `20261215130000`, ainda não aplicada):
 
-1. **Portão de leitura próprio**, `status_extractor_read_gate`: global, nasce fechado, abrir exige `activation_ref`
-   e só se faz por comando direto no banco (RLS forçada, nenhum privilégio para `service_role` ou usuários), igual ao
-   do aplicador. A função de contexto exige SÓ este portão (`extractor_disabled` quando fechado).
+1. **Autorização de leitura própria, por escritório e com validade**, `status_extractor_read_grants`: nasce vazia;
+   autorizar é inserir uma linha (escritório, `activation_ref`, validade de no máximo 30 dias) por comando direto no
+   banco (RLS forçada, nenhum privilégio para `service_role` ou usuários), como o portão do aplicador. A função de
+   contexto exige SÓ uma autorização vigente do próprio escritório (`extractor_disabled` sem ela, se vencida ou se a
+   autorização é de outro escritório).
 2. **O aplicador não muda**: continua exigindo o próprio portão. Com só a leitura aberta, qualquer chamada ao
    aplicador segue recusada com `automation_disabled`, sem gravar — uma segunda trava, além de
    `STATUS_EXTRACTOR_APPLY_ENABLED` e do `observeOnly` do job.
 3. **Só o processamento interno**: a leitura continua restrita ao `service_role` e o job em observação nunca chama o
    aplicador.
 4. **Registro sem texto**: o `report` da observação só tem ids, códigos e status do catálogo.
-5. **Reversão imediata**: fechar o portão de leitura interrompe tudo na próxima execução.
-
-Lista de escritórios autorizados e data de expiração no portão de leitura ficam para quando houver mais de um
-escritório; hoje o portão é global como o do aplicador.
+5. **Reversão imediata**: apagar a linha do escritório (ou deixá-la vencer) interrompe tudo na próxima execução.
 
 **Prova de aceitação** (`tests/unit/conversas-extrator-aplicador-fechado-pg.test.ts`, contra o Postgres local
 descartável, numa transação desfeita no fim; só roda com `STATUS_EXTRACTOR_PG_URL` e `STATUS_EXTRACTOR_PG_MODULE`):
-leitura aberta, aplicador fechado; uma conversa fictícia **sem vínculo** e uma **vinculada a um caso ganho**. O
-extrator gera propostas válidas (atendimento na primeira; atendimento e andamento do caso na segunda), com **zero
-chamadas ao aplicador** e **zero mudanças** em trilhas, versões, decisões, eventos, auditoria, cadastro e vínculos;
-o único registro novo é a reserva do lote do próprio extrator. Mesmo com `STATUS_EXTRACTOR_APPLY_ENABLED` ligado, o
-portão fechado no banco recusa tudo (`automation_disabled`) sem gravar. Prova reversa: sem o interruptor de
-aplicação no extrator, os dois testes de "zero aplicador" falham.
+leitura autorizada para o escritório, aplicador fechado; uma conversa fictícia **sem vínculo** e uma **vinculada a
+um caso ganho**, com as trilhas já existentes por decisão humana real (versão 1). O extrator gera propostas válidas
+(atendimento na primeira; atendimento e andamento do caso na segunda, contra a versão 1), com **zero chamadas ao
+aplicador** e **zero mudanças**: o retrato compara cada trilha linha a linha (status, versão, pausa, marco humano,
+datas), além de decisões, eventos, auditoria, cadastro e vínculos. O único registro novo é a reserva do lote do
+próprio extrator. Mesmo com `STATUS_EXTRACTOR_APPLY_ENABLED` ligado, o portão fechado no banco recusa tudo
+(`automation_disabled`) sem gravar, e o status é `apply_disabled`, nunca `applied`. Provas reversas: sem o
+interruptor de aplicação no extrator, os dois testes de "zero aplicador" falham; com o aplicador aberto de propósito,
+o retrato acusa a mudança mesmo com a mesma quantidade de trilhas.
 
 ## Decisão pendente: provedor e modelo
 
@@ -435,9 +441,10 @@ fictícias e reais anonimizadas, e só então discutir ativação.
   pedidos malformados recusados; contato anonimizado; cascata com a mensagem.
 - Concorrência real da reserva: `extrator-lote-concurrency-check.sh` (uma segura e outra espera; três juntas;
   reentrega enquanto o lote mais novo é reservado; lote liberado pedido por duas).
-- pgTAP `65_conversas_extrator_contexto` (49): superfície e portão de leitura (nasce fechado, protegido, exige
-  `activation_ref`; o portão do aplicador aberto não abre a leitura; com a leitura aberta e o aplicador fechado, o
-  contexto sai e o aplicador recusa sem gravar); outro escritório; ordem, autor, corte e sinal
+- pgTAP `65_conversas_extrator_contexto` (53): superfície e autorização de leitura (nasce vazia, protegida, exige
+  `activation_ref` e validade de até 30 dias; sem autorização, vencida ou de outro escritório = recusada; o portão do
+  aplicador aberto não abre a leitura; com a leitura autorizada e o aplicador fechado, o contexto sai e o aplicador
+  recusa sem gravar); outro escritório; ordem, autor, corte e sinal
   de corte (negação depois do corte fora do texto e marcada; exatamente 1.500 caracteres acentuados ou emojis
   inteiros e não marcados; 1.501 cortados e marcados; arquivo sem texto não marcado); elegibilidade por trilha;
   nenhum horário, telefone, nome, papel ou permissão; caso indisponível com motivo; roteiro; nada gravado.

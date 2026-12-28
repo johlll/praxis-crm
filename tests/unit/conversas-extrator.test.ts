@@ -58,7 +58,7 @@ import {
   statusExtractorDebounceSeconds,
 } from "@/server/status-extractor/job";
 import { EXTRACTOR_SYSTEM_PROMPT, buildExtractionPrompt } from "@/server/status-extractor/prompt";
-import { persistedExtractionResultSchema, runStatusExtraction, toPersistedExtractionResult } from "@/server/status-extractor/run";
+import { applyStatusOf, persistedExtractionResultSchema, runStatusExtraction, toPersistedExtractionResult } from "@/server/status-extractor/run";
 
 const WS = "10000000-0000-4000-8000-000000000001";
 const CONV = "20000000-0000-4000-8000-000000000002";
@@ -242,6 +242,33 @@ describe("2. propostas válidas", () => {
     expect(r.status).toBe("applied");
     expect(c.rpc).toHaveBeenCalledWith("apply_status_track_automation", expect.objectContaining({ p_workspace_id: WS, p_conversation_id: CONV, p_expected_version: 4, p_extractor_ref: REF }));
     expect(JSON.stringify(r)).not.toContain("Enviei os documentos");
+  });
+  it("aplicação ligada e portão do banco fechado: status apply_disabled, nunca applied", async () => {
+    const c = client(context());
+    c.rpc.mockImplementation(async (fn: string, args?: Record<string, unknown>) => {
+      if (fn === "apply_status_track_automation") return { data: null, error: { message: "automation_disabled" } };
+      if (fn === "get_status_automation_context") return { data: context(), error: null };
+      if (fn === "claim_status_extraction_batch") return { data: c.guard.claim(args ?? {}, context().messages.map((m) => m.message_id)), error: null };
+      if (fn === "finish_status_extraction_batch") return { data: c.guard.finish(args ?? {}), error: null };
+      return { data: null, error: { message: "unexpected" } };
+    });
+    const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, model: model(out([{ track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] }])), env: ON_APPLY });
+    expect(r).toMatchObject({ status: "apply_disabled", results: [{ ok: false, code: "automation_disabled" }] });
+    expect(toPersistedExtractionResult(r)).toMatchObject({ status: "apply_disabled", forwarded: 1, results: [{ ok: false, code: "automation_disabled" }] });
+  });
+  it("aplicação ligada e o aplicador recusa tudo: status not_applied", async () => {
+    const r = await runStatusExtraction({ client: client(context()), workspaceId: WS, conversationId: CONV, model: model(out([{ track: "attendance", change: "set_status", to_status: "aguardando_escritorio", step_id: null, evidence: [fact(M_CLI)] }])), env: ON_APPLY });
+    expect(r).toMatchObject({ status: "not_applied", results: [{ ok: true, result: { outcome: "refused" } }] });
+    expect(toPersistedExtractionResult(r)).toMatchObject({ status: "not_applied", results: [{ ok: true, outcome: "refused", reason: "version_stale" }] });
+  });
+  it("applyStatusOf: aplicado se ao menos uma aplicou; desligado só se TODAS vieram automation_disabled", () => {
+    const ok = (outcome: "applied" | "refused") => ({ ok: true as const, result: { outcome, reason: outcome === "refused" ? "version_stale" : null, decisionId: "x", replayed: false } as never });
+    const no = (code: string) => ({ ok: false as const, code });
+    expect(applyStatusOf([])).toBe("not_applied");
+    expect(applyStatusOf([no("automation_disabled"), no("automation_disabled")])).toBe("apply_disabled");
+    expect(applyStatusOf([no("automation_disabled"), no("unknown")])).toBe("not_applied");
+    expect(applyStatusOf([ok("refused"), no("automation_disabled")])).toBe("not_applied");
+    expect(applyStatusOf([ok("refused"), ok("applied")])).toBe("applied");
   });
 });
 
@@ -509,7 +536,7 @@ describe("9. texto cortado", () => {
     expect(VISIBLE).not.toContain("NÃO");
     const c = client(ctxWith(truncated));
     const r = await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out([pedido([M_TRUNC])], ctxWith(truncated))) });
-    expect(r).toMatchObject({ status: "applied", proposals: [], rejected: [{ index: 0, reason: "evidence_truncated" }], results: [] });
+    expect(r).toMatchObject({ status: "not_applied", proposals: [], rejected: [{ index: 0, reason: "evidence_truncated" }], results: [] });
     expect(c.rpc.mock.calls.map((x) => x[0])).toEqual(READ_CLAIM_FINISH);
   });
 
@@ -573,7 +600,8 @@ describe("10. várias propostas para a mesma trilha", () => {
       const applied = (await runStatusExtraction({ client: c, workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out(order, ctx)) })) as Run & { status: string };
       const dry = (await runStatusExtraction({ client: client(ctx), workspaceId: WS, conversationId: CONV, env: ON, model: model(out(order, ctx)) })) as Run & { status: string };
       const calls = c.rpc.mock.calls.filter((x) => x[0] === "apply_status_track_automation").map((x) => (x as unknown[])[1] as Record<string, unknown>);
-      expect([applied.status, dry.status]).toEqual(["applied", "dry_run"]);
+      // O aplicador simulado recusa (version_stale): nada aplicado, e o status diz isso.
+      expect([applied.status, dry.status]).toEqual(["not_applied", "dry_run"]);
       // A mesma seleção na simulação e antes da aplicação; o aplicador recebe exatamente a lista selecionada.
       expect(dry.proposals).toEqual(applied.proposals);
       expect(dry.rejected).toEqual(applied.rejected);
@@ -1239,7 +1267,8 @@ describe("15. resultado guardado pelo Inngest: só campos controlados pelo CRM",
   it("aplicação ligada (fora do job): o resultado guardado traz só códigos e ids do aplicador", async () => {
     const r = await runStatusExtraction({ client: client(), workspaceId: WS, conversationId: CONV, env: ON_APPLY, model: model(out([caseWith(FRAGMENT), attOk])) });
     const persisted = toPersistedExtractionResult(r);
-    expect(persisted).toMatchObject({ status: "applied", forwarded: 1, results: [{ ok: true, outcome: "refused", reason: "version_stale", replayed: false }] });
+    // A única proposta foi recusada (version_stale): o status diz "nada aplicado", não "applied".
+    expect(persisted).toMatchObject({ status: "not_applied", forwarded: 1, results: [{ ok: true, outcome: "refused", reason: "version_stale", replayed: false }] });
     expect(JSON.stringify(persisted)).not.toContain(FRAGMENT.slice(0, 10));
   });
 });

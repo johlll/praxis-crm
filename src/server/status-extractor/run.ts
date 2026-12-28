@@ -28,7 +28,7 @@ import type { Database } from "@/server/types/database";
 /**
  * Extrator de propostas de status (docs/decisoes/conversas-extrator.md). DESLIGADO por padrão, em três camadas:
  *   1. `STATUS_EXTRACTOR_ENABLED` diferente de "true" → não lê nada nem chama ninguém (`disabled`);
- *   2. o portão de LEITURA do extrator no banco fechado → o contexto é recusado (`disabled`). É separado do portão
+ *   2. sem autorização de LEITURA vigente para o escritório (por escritório, com validade) → o contexto é recusado (`disabled`). É separado do portão
  *      do aplicador: com a leitura aberta e o aplicador fechado, o extrator lê e propõe, e nada muda;
  *   3. sem modelo configurado → para antes de qualquer chamada (`no_model`).
  * Aplicar é um quarto interruptor: sem `STATUS_EXTRACTOR_APPLY_ENABLED = "true"` as propostas só são devolvidas
@@ -97,13 +97,28 @@ export type ExtractionRunResult =
   | { status: "model_error"; batch: ExtractionBatch }
   | { status: "invalid_model_output"; reason: "not_json" | "schema"; batch: ExtractionBatch }
   | {
-      status: "dry_run" | "applied";
+      /**
+       * `dry_run`: nada foi ao aplicador. Com a aplicação ligada, o status diz o que o banco FEZ, não o que foi pedido:
+       * `applied` = ao menos uma proposta aplicada; `apply_disabled` = o portão do aplicador no banco recusou todas
+       * (`automation_disabled`); `not_applied` = nenhuma aplicada (nenhuma selecionada, recusadas ou erro).
+       */
+      status: "dry_run" | ApplyStatus;
       batch: ExtractionBatch;
       proposals: StatusAutomationProposal[];
       rejected: { index: number; reason: ProposalRejection }[];
       results: ({ ok: true; result: StatusAutomationResult } | { ok: false; code: string })[];
       report: ObservationEntry[];
     };
+
+type ApplyResults = ({ ok: true; result: StatusAutomationResult } | { ok: false; code: string })[];
+export type ApplyStatus = "applied" | "apply_disabled" | "not_applied";
+
+/** Resume o que o aplicador fez. "Pediu para aplicar" não basta para dizer `applied`. */
+export function applyStatusOf(results: ApplyResults): ApplyStatus {
+  if (results.some((x) => x.ok && x.result.outcome === "applied")) return "applied";
+  if (results.length > 0 && results.every((x) => !x.ok && x.code === "automation_disabled")) return "apply_disabled";
+  return "not_applied";
+}
 
 export function extractorEnabled(env: ExtractionModelEnv): boolean {
   return env.STATUS_EXTRACTOR_ENABLED === "true";
@@ -177,7 +192,7 @@ export async function runStatusExtraction(input: ExtractionRunInput): Promise<Ex
   const report = buildReport(parsed.output, resolved, prompt.refs, rejected, selected);
   if (input.observeOnly || !extractorApplyEnabled(input.env)) return { status: "dry_run", batch, proposals, rejected, results: [], report };
 
-  const results: ({ ok: true; result: StatusAutomationResult } | { ok: false; code: string })[] = [];
+  const results: ApplyResults = [];
   for (const proposal of proposals) {
     try {
       results.push({ ok: true, result: await applyStatusTrackAutomation(input.client, proposal) });
@@ -185,7 +200,7 @@ export async function runStatusExtraction(input: ExtractionRunInput): Promise<Ex
       results.push({ ok: false, code: e instanceof StatusAutomationError ? e.code : "unknown" });
     }
   }
-  return { status: "applied", batch, proposals, rejected, results, report };
+  return { status: applyStatusOf(results), batch, proposals, rejected, results, report };
 }
 
 function buildReport(
@@ -269,6 +284,8 @@ export const persistedExtractionResultSchema = z
       "invalid_model_output",
       "dry_run",
       "applied",
+      "apply_disabled",
+      "not_applied",
       "report_rejected",
     ]),
     code: CODE.nullable(),
@@ -305,6 +322,8 @@ function modelCallOf(r: ExtractionRunResult): PersistedExtractionResult["model_c
   switch (r.status) {
     case "dry_run":
     case "applied":
+    case "apply_disabled":
+    case "not_applied":
       return "answered";
     case "invalid_model_output":
       return "invalid_output";
@@ -332,7 +351,7 @@ export function toPersistedExtractionResult(r: ExtractionRunResult): PersistedEx
         }
       : null;
   const code = r.status === "context_error" || r.status === "guard_error" ? r.code : r.status === "invalid_model_output" ? r.reason : null;
-  const full = r.status === "dry_run" || r.status === "applied";
+  const full = r.status === "dry_run" || r.status === "applied" || r.status === "apply_disabled" || r.status === "not_applied";
   const candidate = {
     status: r.status,
     code,

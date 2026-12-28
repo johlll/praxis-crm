@@ -1,6 +1,6 @@
 -- pgTAP — Conversas + IA: contexto do EXTRATOR (get_status_automation_context).
 --
--- Prova: só o processamento interno (service_role) e só com o portão de LEITURA do extrator aberto — separado do
+-- Prova: só o processamento interno (service_role) e só com autorização de LEITURA vigente do escritório (vencida ou de outro escritório = fechada) — separada do
 -- portão do aplicador: o aplicador aberto não abre a leitura, e a leitura funciona com o aplicador fechado; outro escritório é
 -- inexistente; só mensagens da própria conversa, em ordem, com autor calculado pelo banco, texto cortado com sinal explícito de corte e
 -- elegibilidade temporal por trilha (decisão humana); caso só quando inequívoco e ganho (com roteiro), senão o
@@ -9,7 +9,7 @@
 -- Fixtures do seed: ana=owner no Escritório Um; bruno=owner no Escritório Dois. Dados sintéticos.
 
 begin;
-select plan(49);
+select plan(53);
 
 \set ana    '20000000-0000-0000-0000-000000000001'
 \set bruno  '20000000-0000-0000-0000-000000000002'
@@ -151,24 +151,36 @@ select ok(
   'o contexto é só do processamento interno (service_role)');
 select ok((select p.prosecdef and p.proconfig = array['search_path=""'] from pg_proc p
   where p.oid = 'public.get_status_automation_context(uuid,uuid,integer)'::regprocedure), 'SECURITY DEFINER com search_path vazio');
-select is(pg_temp.n('select count(*) from public.status_extractor_read_gate where singleton and not enabled'), 1::bigint,
-  'portão de leitura do extrator: nasce fechado');
-select ok((select relrowsecurity and relforcerowsecurity from pg_class where oid = 'public.status_extractor_read_gate'::regclass)
-  and not has_table_privilege('service_role', 'public.status_extractor_read_gate', 'select')
-  and not has_table_privilege('service_role', 'public.status_extractor_read_gate', 'update')
-  and not has_table_privilege('authenticated', 'public.status_extractor_read_gate', 'select'),
-  'portão de leitura: RLS forçada e sem privilégio para service_role nem authenticated (só comando direto no banco)');
-select throws_ok($q$update public.status_extractor_read_gate set enabled = true, enabled_at = now()$q$, '23514', null,
-  'portão de leitura: abrir exige activation_ref');
-select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'portão de leitura fechado: o contexto é recusado');
+select is(pg_temp.n('select count(*) from public.status_extractor_read_grants'), 0::bigint,
+  'autorização de leitura do extrator: nasce vazia (nenhum escritório lê)');
+select ok((select relrowsecurity and relforcerowsecurity from pg_class where oid = 'public.status_extractor_read_grants'::regclass)
+  and not has_table_privilege('service_role', 'public.status_extractor_read_grants', 'select')
+  and not has_table_privilege('service_role', 'public.status_extractor_read_grants', 'insert')
+  and not has_table_privilege('service_role', 'public.status_extractor_read_grants', 'update')
+  and not has_table_privilege('authenticated', 'public.status_extractor_read_grants', 'select')
+  and not has_table_privilege('authenticated', 'public.status_extractor_read_grants', 'insert'),
+  'autorização de leitura: RLS forçada e sem privilégio para service_role nem authenticated (só comando direto no banco)');
+select throws_ok(format($q$insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (%L, 'x', now() + interval '1 day')$q$, :'ws_um'),
+  '23514', null, 'autorização de leitura: activation_ref obrigatório e bem formado');
+select throws_ok(format($q$insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (%L, 'teste-65', now() + interval '31 days')$q$, :'ws_um'),
+  '23514', null, 'autorização de leitura: validade de no máximo 30 dias');
+select throws_ok(format($q$insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (%L, 'teste-65', now() - interval '1 minute')$q$, :'ws_um'),
+  '23514', null, 'autorização de leitura: validade precisa terminar depois do início');
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'sem autorização de leitura: o contexto é recusado');
 update public.status_track_automation_gate set enabled = true, enabled_at = now(), activation_ref = 'teste-pgtap-65-aplicador';
 select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'o portão do APLICADOR aberto não abre a leitura do extrator');
 update public.status_track_automation_gate set enabled = false, enabled_at = null, activation_ref = null;
+insert into public.status_extractor_read_grants (workspace_id, activation_ref, enabled_at, expires_at)
+  values (:'ws_um', 'teste-65-vencida', now() - interval '10 days', now() - interval '1 day');
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'autorização de leitura vencida: vale como fechada');
+delete from public.status_extractor_read_grants;
+insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (:'ws_dois', 'teste-65-outro', now() + interval '7 days');
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'escritório fora da lista: recusado (a autorização de outro escritório não vale)');
 select is(pg_temp.u(:'ana', format($q$select get_status_automation_context(%L, %L, 30)$q$, :'ws_um', :'kx')) ->> 'erro',
   'permission denied for function get_status_automation_context', 'usuário autenticado não lê o contexto');
 
--- Só a LEITURA abre; o aplicador continua fechado até o fim do arquivo.
-update public.status_extractor_read_gate set enabled = true, enabled_at = now(), activation_ref = 'teste-pgtap-65';
+-- Só a LEITURA é autorizada (escritório um, além do dois acima); o aplicador continua fechado até o fim do arquivo.
+insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (:'ws_um', 'teste-pgtap-65', now() + interval '7 days');
 select pg_temp.n('select (select count(*) from public.status_tracks) + (select count(*) from public.status_track_automation_decisions)') as antes \gset
 
 select is(pg_temp.ctx(:'ws_um', :'kz') ->> 'erro', 'target_not_found', 'conversa de outro escritório: inexistente');
