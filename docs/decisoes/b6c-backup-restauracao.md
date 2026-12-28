@@ -1,10 +1,11 @@
 # B6c — backup lógico criptografado e restauração testável (plano Free, sem custo)
 
-Estado (atualizado em 14/11/2026): **backup criptografado ATIVADO.** O repositório privado de backups existe, os
-dois secrets estão cadastrados, o agendamento diário está ligado, o primeiro backup e a **restauração local real**
-foram aprovados, e a janela natural de 14/11 rodou (**com quase 7 horas de atraso**). **Correção de confiabilidade
-PREPARADA, NÃO ativada:** encerramento explícito da sessão que segura o snapshot e quatro janelas por dia com trava
-de 20 horas — veja "Confiabilidade do backup" abaixo e "Registro e pendências".
+Estado (atualizado em 28/12/2026): **backup criptografado ATIVO, do banco e do bucket `proposal-documents`.** O
+repositório privado recebeu em 14/11 (commit b3530f5, arquivos do merge c0b0bd1) a versão com a sessão do snapshot
+encerrada e **quatro janelas por dia com trava de 20 horas**; desde então sai um backup completo por dia (o último
+conferido, de 27/12, tinha 796 KB). O bucket `case-documents` **ainda não** entra no backup (o recebimento de
+arquivos segue fechado). **Restauração de emergência num projeto Supabase novo PROVADA em 28/12/2026** — veja
+"Restauração num projeto Supabase novo (C5)" abaixo e `docs/operacao/restauracao-supabase-novo.md`.
 
 ## O que existe e por quê
 
@@ -41,12 +42,13 @@ idêntico ao estado de antes do backup, e a versão anterior (4 `pg_dump` indepe
 própria; sessões/tokens/configuração do Auth além de usuários e identidades; variáveis da Vercel/Inngest.
 **O Storage está em uso:** o bucket `proposal-documents` guarda os PDFs das propostas (B1). Os dados da proposta e
 os metadados dos documentos voltam com o banco, mas os **arquivos PDF não voltam**; uma proposta já decidida
-(aceita ou recusada) nem aceita PDF novo, então o arquivo enviado não pode ser refeito. **Os PDFs não estão
-protegidos pelo backup ativo hoje. Isso é uma pendência obrigatória antes do uso real com documentos importantes**,
-não uma melhoria opcional. A rotina separada e gratuita para o Storage está **implementada (C5a.1), mas NÃO
-ativada**: veja a próxima seção. **O Storage continua desprotegido até a ativação.**
+(aceita ou recusada) nem aceita PDF novo, então o arquivo enviado não pode ser refeito. Por isso os PDFs têm uma
+rotina separada e gratuita, **ativa desde 14/11/2026** (veja a próxima seção). Os documentos por caso
+(`case-documents`) ainda **não** têm.
 
-## Backup do Storage (C5a.1) — implementado, NÃO ativado
+## Backup do Storage (C5a.1) — ATIVO desde 14/11/2026 (só `proposal-documents`)
+
+O texto abaixo descreve a etapa de implementação, antes da ativação; ele fica como registro.
 
 Implementar não é ativar: nesta etapa só existem scripts, testes, o modelo de workflow e este texto. Nenhuma chave foi
 criada, nenhum secret foi cadastrado, nada foi copiado do Storage hospedado e o repositório privado não foi alterado.
@@ -91,7 +93,7 @@ criada, nenhum secret foi cadastrado, nada foi copiado do Storage hospedado e o 
   verdade num destino local** antes de remover o bloqueio de lançamento. Os PDFs nunca aparecem em log nem em
   artefato em texto claro.
 
-## Documentos por caso (`case-documents`) — preparado, NÃO ativado
+## Documentos por caso (`case-documents`) — preparado, NÃO ativado (continua assim em 28/12/2026)
 
 Os documentos anexados aos casos (docs/decisoes/conversas-documentos-caso.md) ficam no bucket privado
 `case-documents`. **Eles não estão protegidos pelo backup ativo.** Por isso o recebimento de arquivos nasce FECHADO
@@ -113,7 +115,9 @@ recuperação — **requisito obrigatório antes do primeiro upload real**.
   recuperação completa; backup incremental em artefatos temporários não é suficiente por si só.
 - **Cópias em backup:** um arquivo removido do caso continua nos pacotes já gerados até o fim da retenção deles.
 
-## Confiabilidade do backup: sessão do snapshot e agendamento — PREPARADO, NÃO ativado
+## Confiabilidade do backup: sessão do snapshot e agendamento — ATIVO desde 14/11/2026
+
+Ativado no repositório privado em 14/11/2026 (commit b3530f5). O texto abaixo registra o problema e a correção.
 
 Dois defeitos reais apareceram em 14/11/2026, **sem perda de dado**. A correção está no código e no modelo, mas
 **não foi copiada para o repositório privado nem confirmada por um backup natural**: até isso acontecer, o backup ativo
@@ -206,17 +210,17 @@ deixar uma janela **natural** rodar; conferir, no banco hospedado e só em leitu
 | 13/11/2026 07:30 | **Primeira janela natural** | **não gerou execução** (causa não determinada) |
 | 13/11/2026 12:38 | Backup **manual de proteção** (run 43426917896), depois de regravar o workflow com o comentário YAML para registrar de novo o agendamento | sucesso em 153 s; 595.535 bytes; checksum conferido; **não** restaurado |
 | 14/11/2026 14:22 | **Janela natural de 07:30** (run 43604486303, por `schedule`) | **rodou com ~6 h 52 min de atraso**; sucesso em 2 min 28 s; a sessão do snapshot ficou órfã no banco (ver "Confiabilidade do backup") |
+| 28/12/2026 16:41 | **Backup manual de proteção** (run 52338802552): nenhuma janela de 28/12 tinha disparado e o último pacote tinha ~26 h | sucesso; artefato de 796.023 bytes com os dois pacotes, checksums conferidos; usado na 2ª prova da C5 |
 
 - A primeira execução natural **foi comprovada, mas atrasada** (a de 13/11 nem ocorreu). O agendamento do GitHub não é
   confiável quanto ao horário: o RPO de ~24 h só vale enquanto houver um backup novo por dia. A correção preparada
   (quatro janelas com trava de 20 h) reduz esse risco, mas **só vale depois de ativada**.
 - Os dois pacotes manuais ficaram guardados criptografados (com o checksum) no computador de João, fora de
   qualquer repositório.
-- **Restauração em um projeto Supabase novo** (migrations primeiro, dados do pacote depois) **continua pendente**:
-  entra junto da separação do Preview (B6d/C5b), que ainda não começou.
-- O que **não** está no backup: Storage do Supabase, incluindo os **PDFs das propostas** (pendência obrigatória,
-  ver acima). RPO ≈ **24 horas**: no pior caso, perde-se o que
-  foi gravado desde o último backup.
+- **Restauração num projeto Supabase novo:** provada em 28/12/2026 (veja a última seção).
+- O que **não** está no backup: o bucket `case-documents` (documentos por caso), a configuração do Auth além de
+  usuários e identidades, e as variáveis da Vercel/Inngest. RPO ≈ **24 horas**, desde que a conferência diária
+  dispare à mão quando o GitHub não disparar (em 28/12/2026 nenhuma janela rodou em cerca de 26 h).
 
 ## Restauração manual
 
@@ -232,16 +236,76 @@ banco **novo** `praxis_restore_<UTC>` e restaura; compara estrutura, linhas por 
 (`restauracao_validada: ...`). **Recusa** qualquer destino com cara de projeto hospedado/Production (hosts
 `*supabase*`, pooler, referência do projeto) e qualquer servidor não local, salvo
 `RESTORE_ALLOW_DISPOSABLE_REMOTE=yes` num servidor descartável. A restauração **local** de um backup real foi
-aprovada em 13/11/2026; a restauração real num **projeto Supabase novo** (migrations primeiro, dados do pacote
-depois) **ainda precisa ser ensaiada** (fica para a separação do Preview) antes de depender dela.
+aprovada em 13/11/2026. Para restaurar num **projeto Supabase novo** (emergência), use os scripts da última seção.
 
 ## Verificação periódica obrigatória
 
-Todo mês: baixar o artefato mais recente, restaurar com o script acima e conferir `restauracao_validada`.
-Registrar a data. Um backup nunca restaurado não conta como backup. Conferir também que o artefato do dia existe
+Todo mês: o ensaio num projeto Supabase descartável descrito em `docs/operacao/restauracao-supabase-novo.md`
+("Ensaio periódico"), que cobre banco, arquivos e permissões. Registrar a data e o resultado nesta página. Um backup nunca restaurado não conta como backup. Conferir também que o artefato do dia existe
 (falha do workflow aparece no GitHub) e acompanhar o tamanho do pacote e o uso de minutos/armazenamento do plano
 gratuito do GitHub (o consumo real **não** foi confirmado por API; a estimativa é de cerca de 2 minutos por dia).
 
 O agendamento do GitHub é de **melhor esforço**: pode atrasar ou descartar execuções sob carga e não avisa quando
 isso acontece. Por isso a conferência diária do artefato (ver `docs/operacao/runbook-operacional.md`) é parte do
 procedimento, não um extra.
+
+## Restauração num projeto Supabase novo (C5) — PROVADA em 28/12/2026
+
+A restauração local (`restore-db.sh`, `restore-storage.sh`) prova que o pacote é íntegro, mas recusa de propósito
+qualquer destino hospedado. Para o desastre real (projeto de Production perdido) existem dois scripts próprios,
+com o passo a passo em `docs/operacao/restauracao-supabase-novo.md`:
+
+- `scripts/backup/restore-supabase.sh` + `restore-supabase-prepare.sql`: banco e login;
+- `scripts/backup/restore-storage-supabase.sh`: arquivos, pela API REST do Storage.
+
+Três diferenças entre um projeto Supabase novo e o original, todas tratadas no preparo e provadas:
+
+1. **Permissões automáticas.** Um projeto novo dá ALL a `anon`, `authenticated` e `service_role` em toda tabela,
+   sequência e função que o papel `postgres` criar em `public`. O original as retirou, e o pacote não as desfaz.
+   Sem o preparo, a 1ª tentativa ficou com **712 permissões diferentes**: um usuário logado lia `leads` diretamente
+   (0 linhas, pela RLS) quando o original responde "permission denied". Com o preparo, sobram só 14 diferenças de
+   escrita (`postgres=arwdDxtm/postgres` explícito no original × padrão no restaurado). A 2ª prova mostrou que elas
+   não mudam o acesso de ninguém: com `scripts/backup/check-acl-efetivo.sql`, que troca cada padrão pelo que ele
+   concede de fato, as permissões efetivas ficaram **idênticas** (veja abaixo).
+2. **O pooler ignora opções de conexão.** `session_replication_role=replica` passado por `PGOPTIONS` não vale; na
+   1ª tentativa os gatilhos rodaram na carga e duplicaram linhas. O script põe o `set local` dentro de cada arquivo.
+3. **O schema `storage` não está no pacote.** Os dois buckets privados (`proposal-documents`, `case-documents`)
+   são recriados no preparo, com as mesmas configurações das migrations; não há policy em `storage.objects`.
+
+Travas dos scripts (além do ref de confirmação e da recusa do ref de Production):
+
+- banco: limpa as variáveis herdadas que o libpq usaria para desviar a conexão (`PGHOSTADDR`, `PGSERVICE`,
+  `PGSERVICEFILE`, `PGSYSCONFDIR`, `PGOPTIONS` e outras); só aceita o endereço exato do pooler
+  (`aws-N-<região>.pooler.supabase.com`) ou `db.<ref>.supabase.co`, porta 5432 e banco `postgres`; recusa destino
+  com tabelas do app ou usuários. Cada arquivo de dados entra numa transação própria (`--single-transaction -f -`),
+  com gatilhos desligados;
+- arquivos: antes do primeiro envio, o bucket precisa existir, ser privado e estar vazio em todas as pastas (listagem
+  completa, com paginação); envia sem sobrescrever; no fim exige exatamente as chaves do manifesto e confere o
+  SHA-256 de cada objeto baixado de volta.
+
+**1ª prova, 28/12/2026** (backup de 27/12, run 52124626640), num projeto Free novo e descartável:
+
+- banco: `restauracao_supabase_validada: tabelas=96 linhas=1761 fks=266 constraints=788`, em 34 s;
+- login de uma conta de demonstração no projeto restaurado: mesmas respostas do original (4 workspaces, 69
+  contatos; `leads`, `opportunities` e `activities` com "permission denied" para acesso direto; nada sem login);
+- arquivos: `storage_supabase_restauracao_validada: bucket=proposal-documents objetos=20 bytes=91569`;
+- travas: destino = Production, URL de Production com confirmação de outro ref, sem `PRAXIS_PRODUCTION_REF`,
+  destino fora do Supabase, banco com dados e bucket com arquivos — todos recusados.
+
+**2ª prova, 28/12/2026, depois da revisão** (backup manual do mesmo dia, run 52338802552), noutro projeto descartável:
+
+- banco: a mesma linha de sucesso, em 33 s, com `PGHOSTADDR=127.0.0.1`, `PGSERVICE` inexistente e `PGOPTIONS`
+  hostis no ambiente (sem a limpeza, a conexão teria falhado); porta 6543, outro banco, host parecido
+  (`….pooler.supabase.com.evil.io`), dois hosts e o ref de Production: todos recusados antes de conectar;
+- carga (Postgres 17 local, mesmo comando do script): erro no meio de um arquivo desfaz o arquivo inteiro (0 linhas)
+  e os gatilhos não rodam na carga (no controle sem o modo réplica, rodam);
+- permissões efetivas (`check-acl-efetivo.sql`, só leitura nos dois lados): **2.478 linhas idênticas** entre
+  Production e o restaurado, incluindo donos, `anon`, `authenticated`, `service_role`, `PUBLIC` e os 64 privilégios
+  padrão;
+- arquivos: com páginas de 3 itens (paginação exercitada), `objetos=20 bytes=91569`; arquivo intruso numa pasta funda
+  → `bucket_destino_nao_vazio` **sem enviar nada**; repetir por cima → `bucket_destino_nao_vazio`; bucket público →
+  `bucket_destino_publico`; numa cópia do script sem a conferência prévia, o intruso em outra pasta foi pego no fim
+  (`validacao_conjunto`).
+
+Os dois projetos descartáveis foram apagados depois das provas, junto com os arquivos decifrados e as chaves
+temporárias.
