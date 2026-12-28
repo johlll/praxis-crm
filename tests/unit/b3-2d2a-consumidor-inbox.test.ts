@@ -208,6 +208,7 @@ function fakeAdapter(opts: {
       if (opts.throwOn === "inspect") throw new Error(`falha interna com ${PHONE}`);
       return opts.envelope ?? { ok: true, envelope: { providerEventId: EVENT_ID, providerEventType: "message.inbound", envelopeVersion: "1", eventCount: 1 } };
     },
+    inspectRouting: () => ({ ok: true, routing: { routingKey: null, accountRef: null, conversation: true } }),
     normalizeEvents: () => {
       if (opts.throwOn === "normalize") throw new Error(`falha interna com ${PHONE}`);
       return opts.normalized ?? { ok: true, events: opts.events ?? [ev(EVENTS.inbound)] };

@@ -5066,6 +5066,7 @@ export type Database = {
             | Database["public"]["Enums"]["whatsapp_environment"]
             | null
           id: string
+          ingest_mode: string
           is_simulator: boolean
           label: string
           last_event_at: string | null
@@ -5089,6 +5090,7 @@ export type Database = {
             | Database["public"]["Enums"]["whatsapp_environment"]
             | null
           id?: string
+          ingest_mode?: string
           is_simulator?: boolean
           label: string
           last_event_at?: string | null
@@ -5112,6 +5114,7 @@ export type Database = {
             | Database["public"]["Enums"]["whatsapp_environment"]
             | null
           id?: string
+          ingest_mode?: string
           is_simulator?: boolean
           label?: string
           last_event_at?: string | null
@@ -5583,6 +5586,54 @@ export type Database = {
           },
         ]
       }
+      whatsapp_webhook_discards: {
+        Row: {
+          channel_id: string
+          discard_count: number
+          discard_day: string
+          environment: Database["public"]["Enums"]["whatsapp_environment"]
+          last_discarded_at: string
+          provider: Database["public"]["Enums"]["whatsapp_provider"]
+          reason: string
+          workspace_id: string
+        }
+        Insert: {
+          channel_id: string
+          discard_count?: number
+          discard_day: string
+          environment: Database["public"]["Enums"]["whatsapp_environment"]
+          last_discarded_at: string
+          provider: Database["public"]["Enums"]["whatsapp_provider"]
+          reason: string
+          workspace_id: string
+        }
+        Update: {
+          channel_id?: string
+          discard_count?: number
+          discard_day?: string
+          environment?: Database["public"]["Enums"]["whatsapp_environment"]
+          last_discarded_at?: string
+          provider?: Database["public"]["Enums"]["whatsapp_provider"]
+          reason?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "whatsapp_webhook_discards_channel_identity_fkey"
+            columns: ["workspace_id", "channel_id", "environment", "provider"]
+            isOneToOne: false
+            referencedRelation: "whatsapp_channels"
+            referencedColumns: ["workspace_id", "id", "environment", "provider"]
+          },
+          {
+            foreignKeyName: "whatsapp_webhook_discards_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: false
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       whatsapp_webhook_inbox: {
         Row: {
           auth_tag: string | null
@@ -5598,6 +5649,7 @@ export type Database = {
           error_code: string | null
           failed_at: string | null
           id: string
+          ingest_mode: string
           key_version: string | null
           last_conflict_at: string | null
           last_conflict_sha256: string | null
@@ -5636,6 +5688,7 @@ export type Database = {
           error_code?: string | null
           failed_at?: string | null
           id?: string
+          ingest_mode?: string
           key_version?: string | null
           last_conflict_at?: string | null
           last_conflict_sha256?: string | null
@@ -5674,6 +5727,7 @@ export type Database = {
           error_code?: string | null
           failed_at?: string | null
           id?: string
+          ingest_mode?: string
           key_version?: string | null
           last_conflict_at?: string | null
           last_conflict_sha256?: string | null
@@ -6446,6 +6500,7 @@ export type Database = {
             | Database["public"]["Enums"]["whatsapp_environment"]
             | null
           id: string
+          ingest_mode: string
           is_simulator: boolean
           label: string
           last_event_at: string | null
@@ -8011,6 +8066,16 @@ export type Database = {
         Args: { p_limit: number; p_reservation_seconds: number }
         Returns: Json
       }
+      whatsapp_inbox_record_discard: {
+        Args: {
+          p_channel_id: string
+          p_provider: Database["public"]["Enums"]["whatsapp_provider"]
+          p_reason: string
+          p_routing_key: string
+          p_workspace_id: string
+        }
+        Returns: Json
+      }
       whatsapp_inbox_release: {
         Args: {
           p_claim_token: string
@@ -8025,6 +8090,7 @@ export type Database = {
           p_body_sha256: string
           p_channel_id: string
           p_ciphertext: string
+          p_conversation_event?: boolean
           p_key_version: string
           p_nonce: string
           p_provider: Database["public"]["Enums"]["whatsapp_provider"]
@@ -8145,6 +8211,15 @@ export type Database = {
         Args: {
           p_actor_user_id: string
           p_conversation_id: string
+          p_workspace_id: string
+        }
+        Returns: Json
+      }
+      whatsapp_set_channel_ingest_mode: {
+        Args: {
+          p_actor_user_id: string
+          p_channel_id: string
+          p_mode: string
           p_workspace_id: string
         }
         Returns: Json

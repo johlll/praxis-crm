@@ -75,6 +75,7 @@ function channelRow(provider: "simulated" | "ycloud", status: Status) {
     is_simulator: provider === "simulated",
     status,
     send_enabled: status === "active",
+    ingest_mode: "full",
     status_changed_at: null,
     created_at: "2026-10-20T12:00:00Z",
     updated_at: "2026-10-20T12:00:00Z",

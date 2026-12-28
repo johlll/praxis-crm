@@ -138,6 +138,8 @@ select is(
                            'whatsapp_reserve_send', 'whatsapp_outbox_begin', 'whatsapp_outbox_finish')
      -- A gravação do horário de origem da mensagem (conversas-horario-origem) tem teste próprio (57).
      and p.proname <> 'whatsapp_record_message_origin_time'
+     -- A troca do modo de captação (modo de observação) tem teste próprio (69).
+     and p.proname <> 'whatsapp_set_channel_ingest_mode'
      and has_function_privilege('service_role', p.oid, 'execute')),
   10,
   'as 10 funções public.whatsapp_* da B3.1 são executáveis por service_role'

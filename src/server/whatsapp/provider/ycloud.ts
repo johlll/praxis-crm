@@ -11,6 +11,7 @@ import {
   type FetchMediaRequest,
   type FetchMediaResult,
   type InspectEnvelopeResult,
+  type InspectRoutingResult,
   type LookupMessageRequest,
   type LookupMessageResult,
   type NormalizedMessageStatus,
@@ -469,6 +470,64 @@ function inspectYCloudEnvelope(json: unknown): InspectEnvelopeResult {
   return { ok: true, envelope: Object.freeze({ providerEventId: id, providerEventType: type, envelopeVersion: version, eventCount: 1 }) };
 }
 
+/**
+ * Roteamento mínimo (modo de observação): só a conta (`wabaId`) e o número do
+ * escritório, no lugar fixo de cada tipo, como a normalização os lê. Nenhum
+ * outro campo é validado aqui: conteúdo malformado de um evento do PRÓPRIO
+ * canal continua sendo guardado e tratado depois, como na B3.2b.
+ */
+function inspectYCloudRouting(json: unknown): InspectRoutingResult {
+  if (!isObj(json)) return { ok: false, reason: "routing_required" };
+  const type = json.type;
+  const required = (wabaId: unknown, phone: unknown, conversation: boolean): InspectRoutingResult => {
+    const key = routingOrNull(wabaId, phone);
+    return key === null ? { ok: false, reason: "routing_required" } : { ok: true, routing: { routingKey: key, accountRef: null, conversation } };
+  };
+  const optional = (wabaId: unknown, phone: unknown): InspectRoutingResult => ({
+    ok: true,
+    routing: { routingKey: routingOrNull(wabaId, phone), accountRef: null, conversation: false },
+  });
+
+  switch (type) {
+    case "whatsapp.inbound_message.received": {
+      const m = isObj(json.whatsappInboundMessage) ? json.whatsappInboundMessage : {};
+      // Grupo fica fora da conversa (a normalização o ignora).
+      if (m.groupId !== undefined && m.groupId !== null) return optional(m.wabaId, m.to);
+      return required(m.wabaId, m.to, true);
+    }
+    case "whatsapp.smb.message.echoes":
+    case "whatsapp.smb.message.created": {
+      const m = isObj(json.whatsappMessage) ? json.whatsappMessage : {};
+      return required(m.wabaId, m.from, true);
+    }
+    case "whatsapp.message.updated": {
+      const m = isObj(json.whatsappMessage) ? json.whatsappMessage : {};
+      if (m.bizType !== undefined && m.bizType !== null && m.bizType !== "" && m.bizType !== "whatsapp") return optional(m.wabaId, m.from);
+      return required(m.wabaId, m.from, true);
+    }
+    case "whatsapp.smb.history": {
+      const inbound = json.whatsappInboundMessage;
+      const outbound = json.whatsappMessage;
+      if (isObj(inbound)) return optional(inbound.wabaId, inbound.to);
+      if (isObj(outbound)) return optional(outbound.wabaId, outbound.from);
+      return optional(null, null);
+    }
+  }
+  if (typeof type === "string" && BUSINESS_ACCOUNT_CODE[type] !== undefined) {
+    const account = isObj(json.whatsappBusinessAccount) ? json.whatsappBusinessAccount : {};
+    if (typeof account.id !== "string" || !WABA_ID.test(account.id)) return { ok: false, reason: "routing_required" };
+    return { ok: true, routing: { routingKey: null, accountRef: account.id, conversation: false } };
+  }
+  if (typeof type === "string" && PHONE_NUMBER_CODE[type] !== undefined) {
+    const phone = isObj(json.whatsappPhoneNumber) ? json.whatsappPhoneNumber : {};
+    const key = routingOrNull(phone.wabaId, phone.phoneNumber);
+    if (key === null) return { ok: false, reason: "routing_required" };
+    return { ok: true, routing: { routingKey: key, accountRef: phone.wabaId as string, conversation: false } };
+  }
+  // Tipo sem número conhecido (modelos, chamadas, desconhecidos): fora da conversa.
+  return optional(null, null);
+}
+
 // ---------------------------------------------------------------------
 // O adaptador
 // ---------------------------------------------------------------------
@@ -543,6 +602,19 @@ export class YCloudWhatsAppProvider implements WhatsAppProvider {
       return { ok: false, reason: "invalid_json" };
     }
     return inspectYCloudEnvelope(json);
+  }
+
+  inspectRouting(body: VerifiedWebhookBody): InspectRoutingResult {
+    if (!VerifiedWebhookBody.is(body)) return { ok: false, reason: "unverified_body" };
+    const text = body.decodeUtf8Strict();
+    if (text === null) return { ok: false, reason: "invalid_json" };
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    }
+    return inspectYCloudRouting(json);
   }
 
   normalizeEvents(body: VerifiedWebhookBody): NormalizeEventsResult {

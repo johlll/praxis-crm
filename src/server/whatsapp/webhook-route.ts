@@ -23,7 +23,10 @@ import { readWhatsAppWebhookBody } from "@/server/whatsapp/webhook";
  *     só existe por dentro: nunca na URL, na resposta ou no evento;
  *  4. assinatura sobre os bytes, com o segredo DESSE canal (401 igual para
  *     toda falha). O localizador não autentica nada;
- *  5. inspeção mínima do envelope e gravação na inbox cifrada (B3.2b);
+ *  5. inspeção mínima do envelope, conferência do número do escritório e
+ *     gravação na inbox cifrada (B3.2b). Evento de outro número, ou fora do
+ *     escopo do modo de observação, é descartado sem guardar nada e recebe
+ *     200 (o provedor não tenta de novo);
  *  6. evento interno `{ inboxId }`, com id = id da inbox, só para canal
  *     ativo e nunca em conflito. Falha aqui não desfaz a gravação: a
  *     entrada fica pendente, durável, para o reconciliador (B3.2e).
@@ -133,6 +136,9 @@ export async function handleWhatsAppWebhookRequest(
       }
       return fail("service_unavailable");
     }
+
+    // Descartado (outro número ou fora da observação): nada foi guardado.
+    if (stored.outcome === "discarded") return received();
 
     // 6. Evento interno: canal ativo, nunca em conflito. A falha não desfaz
     // a gravação; a entrada fica pendente para o reconciliador (B3.2e).
