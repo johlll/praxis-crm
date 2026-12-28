@@ -170,13 +170,27 @@ begin
     when 'i' then (select md5(x::text) from public.whatsapp_identities x where x.id = split_part(l.chave, ':', 2)::uuid)
     when 'c' then (select md5(x::text) from public.conversations x where x.id = split_part(l.chave, ':', 2)::uuid)
     when 'm' then (select md5((to_jsonb(x) - array['origin_time_at', 'origin_time_source', 'origin_time_issue'])::text) from public.messages x where x.id = split_part(l.chave, ':', 2)::uuid)
-    when 'h' then (select md5((to_jsonb(x) - 'provider_account_ref' - 'last_event_at' - 'provider_status_event_at')::text) from public.whatsapp_channels x where x.id = split_part(l.chave, ':', 2)::uuid)
+    -- Sem ingest_mode (modo de observação, migration posterior): conferido abaixo, nasce 'full' nas linhas antigas.
+    when 'h' then (select md5((to_jsonb(x) - 'provider_account_ref' - 'last_event_at' - 'provider_status_event_at' - 'ingest_mode')::text) from public.whatsapp_channels x where x.id = split_part(l.chave, ':', 2)::uuid)
     when 'l' then (select md5(x::text) from public.whatsapp_effect_ledger x where x.id = split_part(l.chave, ':', 2)::uuid)
-    -- Sem as colunas técnicas da reconciliação (B3.2e), que uma migration posterior acrescenta.
-    when 'b' then (select md5((to_jsonb(x) - array['reconcile_token', 'reconcile_reserved_at', 'reconcile_reserved_until', 'reconcile_attempts', 'last_republished_at', 'last_republish_error_code', 'reconcile_next_at'])::text) from public.whatsapp_webhook_inbox x where x.id = split_part(l.chave, ':', 2)::uuid)
+    -- Sem as colunas técnicas da reconciliação (B3.2e) e sem ingest_mode (modo de observação), que migrations
+    -- posteriores acrescentam.
+    when 'b' then (select md5((to_jsonb(x) - array['reconcile_token', 'reconcile_reserved_at', 'reconcile_reserved_until', 'reconcile_attempts', 'last_republished_at', 'last_republish_error_code', 'reconcile_next_at', 'ingest_mode'])::text) from public.whatsapp_webhook_inbox x where x.id = split_part(l.chave, ':', 2)::uuid)
   end;
   if v_bad <> 0 then
     raise exception '% linha(s) de canal, identidade, conversa, mensagem, ledger ou inbox mudaram na migration', v_bad;
+  end if;
+
+  -- Modo de observação: canais e entradas antigos continuam no modo completo (nada muda de comportamento).
+  select count(*) into v_bad
+  from public.upgrade_b3d2b2b3b_linhas l
+  where case split_part(l.chave, ':', 1)
+    when 'h' then (select x.ingest_mode from public.whatsapp_channels x where x.id = split_part(l.chave, ':', 2)::uuid)
+    when 'b' then (select x.ingest_mode from public.whatsapp_webhook_inbox x where x.id = split_part(l.chave, ':', 2)::uuid)
+    else 'full'
+  end is distinct from 'full';
+  if v_bad <> 0 then
+    raise exception '% canal(is) ou entrada(s) antigos não ficaram em ingest_mode full', v_bad;
   end if;
 
   select count(*) into v_bad
