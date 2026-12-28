@@ -20,7 +20,7 @@
 
 -- Autorização de LEITURA do extrator, POR ESCRITÓRIO e COM VALIDADE. Nasce vazia (nenhum escritório lê); autorizar
 -- é inserir uma linha por comando direto no banco (como o portão do aplicador: não há função de API). Validade de no
--- máximo 30 dias; vencida, vale como fechada. Revogar = apagar a linha (ou deixar vencer).
+-- máximo 30 dias; antes do início (enabled_at no futuro) ou vencida, vale como fechada. Revogar = apagar a linha (ou deixar vencer).
 create table public.status_extractor_read_grants (
   workspace_id uuid primary key references public.workspaces (id) on delete cascade,
   activation_ref text not null,
@@ -60,10 +60,11 @@ declare
   v_reason text;
   v_messages jsonb;
 begin
-  -- Autorização de leitura vigente PARA ESTE escritório (a hora é a do banco; vencida = fechada).
+  -- Autorização de leitura VIGENTE para este escritório (a hora é a do banco): já começou e ainda não venceu.
+  -- Início no futuro = ainda fechada; vencida = fechada.
   if not exists (
     select 1 from public.status_extractor_read_grants g
-    where g.workspace_id = p_workspace_id and g.expires_at > now()
+    where g.workspace_id = p_workspace_id and g.enabled_at <= now() and g.expires_at > now()
   ) then
     raise exception 'extractor_disabled';
   end if;

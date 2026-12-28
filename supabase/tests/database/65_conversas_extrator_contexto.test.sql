@@ -9,7 +9,7 @@
 -- Fixtures do seed: ana=owner no Escritório Um; bruno=owner no Escritório Dois. Dados sintéticos.
 
 begin;
-select plan(53);
+select plan(54);
 
 \set ana    '20000000-0000-0000-0000-000000000001'
 \set bruno  '20000000-0000-0000-0000-000000000002'
@@ -173,6 +173,10 @@ update public.status_track_automation_gate set enabled = false, enabled_at = nul
 insert into public.status_extractor_read_grants (workspace_id, activation_ref, enabled_at, expires_at)
   values (:'ws_um', 'teste-65-vencida', now() - interval '10 days', now() - interval '1 day');
 select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'autorização de leitura vencida: vale como fechada');
+delete from public.status_extractor_read_grants;
+insert into public.status_extractor_read_grants (workspace_id, activation_ref, enabled_at, expires_at)
+  values (:'ws_um', 'teste-65-futura', now() + interval '1 day', now() + interval '2 days');
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'autorização de leitura que só começa amanhã: ainda fechada');
 delete from public.status_extractor_read_grants;
 insert into public.status_extractor_read_grants (workspace_id, activation_ref, expires_at) values (:'ws_dois', 'teste-65-outro', now() + interval '7 days');
 select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'escritório fora da lista: recusado (a autorização de outro escritório não vale)');

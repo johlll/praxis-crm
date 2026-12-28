@@ -396,8 +396,8 @@ mesmo interruptor. Agora (migration `20261215130000`, ainda não aplicada):
 1. **Autorização de leitura própria, por escritório e com validade**, `status_extractor_read_grants`: nasce vazia;
    autorizar é inserir uma linha (escritório, `activation_ref`, validade de no máximo 30 dias) por comando direto no
    banco (RLS forçada, nenhum privilégio para `service_role` ou usuários), como o portão do aplicador. A função de
-   contexto exige SÓ uma autorização vigente do próprio escritório (`extractor_disabled` sem ela, se vencida ou se a
-   autorização é de outro escritório).
+   contexto exige SÓ uma autorização vigente do próprio escritório (`extractor_disabled` sem ela, se ainda não
+   começou, se vencida ou se a autorização é de outro escritório).
 2. **O aplicador não muda**: continua exigindo o próprio portão. Com só a leitura aberta, qualquer chamada ao
    aplicador segue recusada com `automation_disabled`, sem gravar — uma segunda trava, além de
    `STATUS_EXTRACTOR_APPLY_ENABLED` e do `observeOnly` do job.
@@ -442,7 +442,8 @@ fictícias e reais anonimizadas, e só então discutir ativação.
 - Concorrência real da reserva: `extrator-lote-concurrency-check.sh` (uma segura e outra espera; três juntas;
   reentrega enquanto o lote mais novo é reservado; lote liberado pedido por duas).
 - pgTAP `65_conversas_extrator_contexto` (53): superfície e autorização de leitura (nasce vazia, protegida, exige
-  `activation_ref` e validade de até 30 dias; sem autorização, vencida ou de outro escritório = recusada; o portão do
+  `activation_ref` e validade de até 30 dias; sem autorização, com início no futuro, vencida ou de outro escritório =
+  recusada; o portão do
   aplicador aberto não abre a leitura; com a leitura autorizada e o aplicador fechado, o contexto sai e o aplicador
   recusa sem gravar); outro escritório; ordem, autor, corte e sinal
   de corte (negação depois do corte fora do texto e marcada; exatamente 1.500 caracteres acentuados ou emojis
