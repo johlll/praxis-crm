@@ -20,16 +20,14 @@ Atualizado em 13/11/2026. Ver também: `docs/decisoes/b6c-backup-restauracao.md`
 
 Estas quatro coisas **não estão resolvidas**. Ficam registradas aqui para ninguém assumir que estão cobertas.
 
-### 1. PDFs das propostas não estão protegidos pelo backup atual
+### 1. Documentos por caso ainda não entram no backup
 
-- O bucket `proposal-documents` (Supabase Storage) está **em uso** e fica **fora do backup lógico atual**. Os dados
-  da proposta e os metadados dos documentos voltam com o banco; **os arquivos PDF não**.
-- Uma proposta já aceita ou recusada não aceita PDF novo, então o arquivo enviado **não pode ser refeito**.
-- É uma **pendência obrigatória antes do uso real com documentos importantes**. Não é melhoria opcional.
-- A **rotina separada e gratuita** para o Storage (C5a.1) está **implementada, mas NÃO ativada**: o Storage continua
-  desprotegido até a ativação. Usará uma chave S3 dedicada ao backup, revogável e guardada só no repositório privado;
-  ela tem acesso total ao Storage, então vazamento exige revogar a chave na hora. A restauração real será validada
-  antes de remover o bloqueio de lançamento. Detalhes em `docs/decisoes/b6c-backup-restauracao.md`.
+- O bucket `proposal-documents` (PDFs das propostas) **está no backup desde 14/11/2026**, numa rotina separada e
+  gratuita, e a restauração dele num projeto Supabase novo foi **provada em 28/12/2026**
+  (`docs/operacao/restauracao-supabase-novo.md`). A chave S3 dedicada tem acesso total ao Storage: vazamento exige
+  revogar a chave na hora.
+- O bucket `case-documents` (documentos por caso) **não está no backup**. Hoje o recebimento está fechado, então ele
+  está vazio; **antes de abrir o recebimento**, ele precisa entrar na rotina de backup.
 - Até lá, o CRM não pode ser o único lugar onde um documento importante existe.
 
 ### 2. A11: a reconciliação não cumpre a frequência configurada
@@ -74,21 +72,17 @@ Estas quatro coisas **não estão resolvidas**. Ficam registradas aqui para ning
   não deve ser tratada como comprovada. Quando a execução das 06:17 UTC aparecer verde no Inngest pela primeira
   vez, avise o João para registrar.
 
-### 4. Backup: agendamento atrasa e a sessão do snapshot ficava órfã — correção PREPARADA, não ativada
+### 4. Backup: o agendamento do GitHub atrasa e às vezes não dispara
 
-- A janela de 13/11 às 07:30 UTC **não gerou execução**. A de 14/11 **rodou, mas às 14:22 UTC** (cerca de 6 h 52 min
-  de atraso), com sucesso (2 min 28 s). O agendamento do GitHub funciona, mas **atrasa e pode descartar**: o RPO de
-  ~24 h só vale enquanto houver um backup novo por dia.
-- Depois desse backup, a sessão que **segura o snapshot** ficou **órfã no banco**: a versão atual a mantém com
-  `pg_sleep(14400)` (4 horas) e, no fim, só encerra o cliente local. Ela mantém a transação aberta e centenas de
-  travas de leitura por até 4 horas, o que **pode atrasar uma migration**. Nenhum dado foi afetado.
-- **Correção preparada no código e no modelo; NÃO está ativada.** (1) O script passa a encerrar a sessão do snapshot
-  de forma explícita (`COMMIT` e fim da sessão, conferidos por outra conexão) antes de declarar o backup concluído e
-  em qualquer falha ou sinal. (2) O modelo do workflow passa a ter **quatro janelas por dia** (07:30, 11:30, 15:30 e
-  19:30 UTC) e uma **trava de 20 horas**: se já existe um backup completo e bem-sucedido com menos de 20 horas, a
-  execução termina sem tocar em banco, Storage ou secrets; o disparo manual sempre executa. O objetivo continua
-  sendo **RPO de aproximadamente 24 horas**. **Só passa a valer depois de copiada para o repositório privado e
-  confirmada por um backup NATURAL.** Detalhes em `docs/decisoes/b6c-backup-restauracao.md`.
+- A correção de 14/11/2026 está **ativa** no repositório privado (commit `b3530f5`): a sessão que segura o snapshot é
+  encerrada de forma explícita e conferida, e há **quatro janelas por dia** (07:30, 11:30, 15:30 e 19:30 UTC) com
+  trava de 20 horas. O disparo manual sempre executa.
+- O que continua sem solução é o **agendador do GitHub**: ele atrasa horas e às vezes não dispara nenhuma janela. Em
+  13/11 a janela não rodou; em 14/11 rodou com cerca de 7 h de atraso; em **28/12/2026 nenhuma janela disparou até
+  16:30 UTC** (último pacote com cerca de 26 h) e foi preciso o disparo manual.
+- Por isso a conferência diária olha a **idade do último pacote** e dispara à mão quando passa de 24 horas (veja "O
+  que verificar todo dia"). O RPO de ~24 h depende dessa conferência. Detalhes em
+  `docs/decisoes/b6c-backup-restauracao.md`.
 
 ## Onde consultar cada coisa
 
@@ -98,7 +92,7 @@ Estas quatro coisas **não estão resolvidas**. Ficam registradas aqui para ning
 | Banco e login (Supabase) | Dados e autenticação (projeto `rgoeppjwnltcbeqipovh`) | [Painel do projeto](https://supabase.com/dashboard/project/rgoeppjwnltcbeqipovh) · [Logs](https://supabase.com/dashboard/project/rgoeppjwnltcbeqipovh/logs/explorer) · [Migrations](https://supabase.com/dashboard/project/rgoeppjwnltcbeqipovh/database/migrations) |
 | Rotinas (Inngest) | App `praxis-crm`, cinco funções sincronizadas: `c1-automations-scheduler` (a cada 10 min a partir desta mudança; era a cada 2 min), `a11-reconciler-scheduler` (a cada 10 min), `a11-retention-scheduler` (uma vez por hora, minuto 23; sincronizada a cada 10 min até o próximo Resync), `c3b-privacy-retention-scheduler` (06:17 UTC = 03:17 em Brasília) e `a11-process-form-submission` (só quando há envio de formulário) | [Painel do Inngest](https://app.inngest.com) → app `praxis-crm` → Runs |
 | CI e reconciliação (GitHub) | Testes de cada PR; reconciliação agendada da captação de formulários | [Actions do repositório](https://github.com/johlll/praxis-crm/actions) |
-| Backup (GitHub, repositório **privado**) | Backup diário às 07:30 UTC (04:30 em Brasília); o modelo novo, com quatro janelas por dia e trava de 20 h, está preparado e **ainda não foi ativado** | [Actions dos backups](https://github.com/johlll/praxis-crm-backups/actions) (só quem tem acesso ao repositório privado) |
+| Backup (GitHub, repositório **privado**) | Backup do banco e dos PDFs das propostas, ativo desde 14/11/2026: quatro janelas por dia (07:30, 11:30, 15:30 e 19:30 UTC) e no máximo um backup completo a cada 20 h | [Actions dos backups](https://github.com/johlll/praxis-crm-backups/actions) (só quem tem acesso ao repositório privado) |
 
 Status dos serviços, para separar "é conosco" de "é do provedor":
 [Vercel](https://www.vercel-status.com) · [Supabase](https://status.supabase.com) ·
@@ -106,13 +100,15 @@ Status dos serviços, para separar "é conosco" de "é do provedor":
 
 ## O que verificar todo dia (5 minutos)
 
-Faça depois das **04:45 de Brasília**, quando o backup do dia já deveria ter terminado.
+Faça de manhã, depois das **04:45 de Brasília**.
 
-1. **Backup.** Nas Actions do repositório privado, a execução mais recente é a de hoje, está **verde** e tem o
-   **artefato** `praxis-backup-…` anexado. Execução ausente, vermelha ou sem artefato = alerta (seção abaixo).
-   O agendamento atual atrasa: se a execução de hoje ainda não apareceu, espere e confira de novo mais tarde.
-   *Quando o modelo novo for ativado* (quatro janelas), execuções verdes com o job `backup` **pulado** serão o
-   esperado sempre que já houver backup completo com menos de 20 horas; o que importa é existir um artefato recente.
+1. **Backup: olhe a idade do último pacote, não a cor da execução.** Nas Actions do repositório privado, ache o
+   artefato `praxis-backup-…` mais recente e veja quando ele foi criado. Execuções verdes **sem** artefato são
+   normais (a janela viu que já havia backup com menos de 20 horas e pulou); verde não quer dizer que há backup novo.
+   - artefato com **menos de 24 horas**: tudo certo;
+   - **mais de 24 horas** (o GitHub atrasou ou descartou as janelas): dispare o workflow à mão (*Run workflow*). Ele
+     só lê o banco e os arquivos. Confira que a execução manual ficou verde **e** anexou um artefato novo;
+   - execução manual vermelha ou sem artefato = alerta (seção abaixo).
 2. **Aplicação.** O último deployment de **Production** está **Ready** e o CRM abre e deixa entrar.
 3. **Rotinas.** No Inngest, `c1-automations-scheduler` tem execuções recentes e verdes (uma a cada 10 minutos) e a
    `c3b-privacy-retention-scheduler` do dia (06:17 UTC) aparece verde. Enquanto a primeira execução natural da rotina
@@ -122,7 +118,8 @@ Faça depois das **04:45 de Brasília**, quando o backup do dia já deveria ter 
 ## O que verificar toda semana
 
 - **Backup:** há um artefato por dia nos últimos 7 dias, e o tamanho do pacote não mudou de forma brusca (hoje
-  fica perto de 0,6 MB). Todo **mês**, a restauração de teste descrita no runbook do backup.
+  fica perto de 0,6 MB). Todo **mês**, o ensaio de restauração num projeto descartável
+  (`docs/operacao/restauracao-supabase-novo.md`, "Ensaio periódico").
 - **CI:** o último CI da `main` está verde. A reconciliação da A11 segue com o bloqueio conhecido (frequência não
   cumprida, veja as pendências): anote se piorar ou se alguma execução ficar vermelha.
 - **Supabase:** o projeto não foi **pausado** e o uso de banco e armazenamento do plano gratuito está longe do
