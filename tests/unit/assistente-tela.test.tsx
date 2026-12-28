@@ -226,8 +226,9 @@ describe("cartão de confirmação", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirmar cadastro" }));
     await waitFor(() => expect(mocks.confirm).toHaveBeenCalledWith({ requestId: REQ, ticket: TICKET, draft: { ...draft, legalArea: "Cível" }, decision: { kind: "new" } }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Recusado. Nada foi gravado.");
-    // O cartão continua para tentar de novo.
-    expect(screen.getByRole("button", { name: "Confirmar cadastro" })).toBeEnabled();
+    // O cartão continua para tentar de novo. O aviso pode aparecer antes de a transição terminar (o botão ainda diz
+    // "Gravando…"): espera o botão voltar em vez de lê-lo no mesmo instante.
+    expect(await screen.findByRole("button", { name: "Confirmar cadastro" })).toBeEnabled();
   });
 
   it("mudar o nome na correção pede nova conferência de duplicidade", async () => {
@@ -270,7 +271,8 @@ describe("cartão de confirmação", () => {
     await renderWithCard(confirmBlock);
     fireEvent.click(await screen.findByRole("button", { name: "Confirmar cadastro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Não consegui confirmar se o cadastro foi gravado.");
-    fireEvent.click(screen.getByRole("button", { name: "Confirmar de novo" }));
+    // O aviso pode aparecer antes de a transição terminar (o botão ainda diz "Gravando…"): espera o botão novo.
+    fireEvent.click(await screen.findByRole("button", { name: "Confirmar de novo" }));
     expect(await screen.findByText("Este cadastro já estava gravado")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Abrir o lead" })).toHaveAttribute("href", "/leads/l9");
     expect(mocks.confirm.mock.calls.map(([arg]) => (arg as { requestId: string }).requestId)).toEqual([REQ, REQ]);
@@ -281,7 +283,8 @@ describe("cartão de confirmação", () => {
     await renderWithCard(confirmBlock);
     fireEvent.click(await screen.findByRole("button", { name: "Confirmar cadastro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Não sei se o cadastro foi gravado");
-    expect(screen.getByRole("button", { name: "Confirmar de novo" })).toBeEnabled();
+    // O aviso pode aparecer antes de a transição terminar (o botão ainda diz "Gravando…"): espera o botão novo.
+    expect(await screen.findByRole("button", { name: "Confirmar de novo" })).toBeEnabled();
   });
 });
 
