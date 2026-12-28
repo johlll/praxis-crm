@@ -4,7 +4,7 @@ Use quando o projeto de Production do Supabase foi perdido, apagado ou corrompid
 ponta em 28/12/2026 (veja `docs/decisoes/b6c-backup-restauracao.md`, "Restauração num projeto Supabase novo").
 Tempo total esperado: cerca de 30 minutos, quase tudo espera.
 
-O que se perde: o que foi feito depois do último backup (no máximo cerca de um dia). Os documentos por caso
+O que se perde: o que foi feito depois do último backup completo; a perda corresponde à idade desse pacote (normalmente menos de 24 h, mais se o GitHub deixou de disparar as janelas). Os documentos por caso
 (`case-documents`) ainda não entram no backup.
 
 ## Antes de começar
