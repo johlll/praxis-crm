@@ -4272,6 +4272,27 @@ export type Database = {
           },
         ]
       }
+      status_extractor_read_gate: {
+        Row: {
+          activation_ref: string | null
+          enabled: boolean
+          enabled_at: string | null
+          singleton: boolean
+        }
+        Insert: {
+          activation_ref?: string | null
+          enabled?: boolean
+          enabled_at?: string | null
+          singleton?: boolean
+        }
+        Update: {
+          activation_ref?: string | null
+          enabled?: boolean
+          enabled_at?: string | null
+          singleton?: boolean
+        }
+        Relationships: []
+      }
       status_track_automation_decision_evidence: {
         Row: {
           decision_id: string

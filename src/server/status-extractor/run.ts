@@ -28,7 +28,8 @@ import type { Database } from "@/server/types/database";
 /**
  * Extrator de propostas de status (docs/decisoes/conversas-extrator.md). DESLIGADO por padrão, em três camadas:
  *   1. `STATUS_EXTRACTOR_ENABLED` diferente de "true" → não lê nada nem chama ninguém (`disabled`);
- *   2. o portão do aplicador no banco fechado → o contexto é recusado (`disabled`);
+ *   2. o portão de LEITURA do extrator no banco fechado → o contexto é recusado (`disabled`). É separado do portão
+ *      do aplicador: com a leitura aberta e o aplicador fechado, o extrator lê e propõe, e nada muda;
  *   3. sem modelo configurado → para antes de qualquer chamada (`no_model`).
  * Aplicar é um quarto interruptor: sem `STATUS_EXTRACTOR_APPLY_ENABLED = "true"` as propostas só são devolvidas
  * (`dry_run`, modo de observação). `observeOnly` força a observação qualquer que seja a variável (o job interno
@@ -123,7 +124,7 @@ export async function runStatusExtraction(input: ExtractionRunInput): Promise<Ex
     context = await loadExtractionContext(input.client, input.workspaceId, input.conversationId);
   } catch (e) {
     const code = e instanceof ExtractionContextError ? e.code : "unknown";
-    return code === "automation_disabled" ? { status: "disabled" } : { status: "context_error", code };
+    return code === "extractor_disabled" ? { status: "disabled" } : { status: "context_error", code };
   }
   if (!input.model) return { status: "no_model" };
   if (context.messages.length === 0) return { status: "no_messages" };

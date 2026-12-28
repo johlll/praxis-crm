@@ -202,7 +202,7 @@ describe("1. desligado por padrão", () => {
     expect(m.complete).not.toHaveBeenCalled();
   });
   it("portão do banco fechado: disabled, sem chamar o modelo", async () => {
-    const c = { rpc: vi.fn(async () => ({ data: null, error: { message: "automation_disabled" } })) };
+    const c = { rpc: vi.fn(async () => ({ data: null, error: { message: "extractor_disabled" } })) };
     const m = model(out([]));
     await expect(runStatusExtraction({ client: c as never, workspaceId: WS, conversationId: CONV, model: m, env: ON })).resolves.toEqual({ status: "disabled" });
     expect(m.complete).not.toHaveBeenCalled();

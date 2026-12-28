@@ -6,7 +6,8 @@ import type { Database } from "@/server/types/database";
 
 /**
  * Contexto autorizado do extrator (docs/decisoes/conversas-extrator.md), lido pela função do banco
- * `get_status_automation_context` (só service_role, só com o portão do aplicador aberto).
+ * `get_status_automation_context` (só service_role, só com o portão de LEITURA do extrator aberto — independente do
+ * portão do aplicador: o extrator lê e propõe com o aplicador fechado).
  *
  * O banco decide o que entra: só a conversa pedida, deste escritório; autor calculado pelo banco; texto cortado
  * em 1.500 caracteres COM o sinal explícito `text_truncated` (texto completo de exatamente 1.500 não é cortado);
@@ -66,7 +67,7 @@ export type ExtractionContext = z.infer<typeof extractionContextSchema>;
 export type ContextMessage = z.infer<typeof contextMessageSchema>;
 
 export type ExtractionContextErrorCode =
-  | "automation_disabled"
+  | "extractor_disabled"
   | "target_not_found"
   | "contact_anonymized"
   | "invalid_request"
@@ -81,7 +82,7 @@ export class ExtractionContextError extends Error {
   }
 }
 
-const DB_CODES = ["automation_disabled", "target_not_found", "contact_anonymized", "invalid_request"] as const;
+const DB_CODES = ["extractor_disabled", "target_not_found", "contact_anonymized", "invalid_request"] as const;
 
 export async function loadExtractionContext(
   client: Pick<SupabaseClient<Database>, "rpc">,

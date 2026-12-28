@@ -1,8 +1,10 @@
 -- Conversas + IA — EXTRATOR: contexto autorizado para produzir propostas ao aplicador.
 --
 -- Decisões em docs/decisoes/conversas-extrator.md. Uma única função de LEITURA, só do processamento interno
--- (service_role) e só com o portão do aplicador aberto (status_track_automation_gate): fechado, ela recusa com
--- automation_disabled, como o aplicador. Nada aqui grava, envia mensagem ou muda status.
+-- (service_role) e só com o portão de LEITURA do extrator aberto (status_extractor_read_gate): fechado, ela recusa
+-- com extractor_disabled. O portão de leitura é SEPARADO do portão do aplicador (status_track_automation_gate): o
+-- extrator pode ler e propor com o aplicador fechado (nenhuma mudança de status). Nada aqui grava, envia mensagem
+-- ou muda status.
 --
 -- O que entrega (da conversa pedida, DESTE escritório):
 --   * situação do atendimento: estado, versão e pausa;
@@ -16,6 +18,27 @@
 -- dado de outra conversa ou escritório. O extrator não recebe nada que possa repassar como "fato" de tempo,
 -- identidade ou autoridade.
 
+-- Portão de LEITURA do extrator: global, nasce fechado, abre só por comando direto no banco (como o do aplicador).
+create table public.status_extractor_read_gate (
+  singleton boolean primary key default true check (singleton),
+  enabled boolean not null default false,
+  activation_ref text,
+  enabled_at timestamptz,
+  constraint status_extractor_read_gate_activation check (
+    (not enabled and enabled_at is null)
+    or (enabled and enabled_at is not null and activation_ref is not null and activation_ref ~ '^\S{3,200}$')
+  )
+);
+
+insert into public.status_extractor_read_gate (singleton, enabled) values (true, false);
+
+comment on table public.status_extractor_read_gate is
+  'Conversas + IA (extrator): portão GLOBAL de LEITURA do extrator. Nasce fechado; abrir exige activation_ref e só se faz por comando direto no banco (não há função de API). Fechado = get_status_automation_context recusa com extractor_disabled. Independente do portão do aplicador: aberto aqui e fechado lá, o extrator lê e propõe, e nada é aplicado.';
+
+alter table public.status_extractor_read_gate enable row level security;
+alter table public.status_extractor_read_gate force row level security;
+revoke all on table public.status_extractor_read_gate from public, anon, authenticated, service_role;
+
 create function public.get_status_automation_context(
   p_workspace_id uuid,
   p_conversation_id uuid,
@@ -27,7 +50,7 @@ security definer
 set search_path = ''
 as $body$
 declare
-  v_gate public.status_track_automation_gate;
+  v_gate public.status_extractor_read_gate;
   v_conv public.conversations;
   v_att public.status_tracks;
   v_cp public.status_tracks;
@@ -38,9 +61,9 @@ declare
   v_reason text;
   v_messages jsonb;
 begin
-  select * into v_gate from public.status_track_automation_gate where singleton;
+  select * into v_gate from public.status_extractor_read_gate where singleton;
   if v_gate.enabled is distinct from true then
-    raise exception 'automation_disabled';
+    raise exception 'extractor_disabled';
   end if;
   if p_workspace_id is null or p_conversation_id is null or p_limit is null or p_limit < 1 or p_limit > 50 then
     raise exception 'invalid_request';
@@ -131,7 +154,7 @@ end;
 $body$;
 
 comment on function public.get_status_automation_context(uuid, uuid, integer) is
-  'Conversas + IA (extrator): contexto de LEITURA para propor mudanças ao aplicador — situação do atendimento, caso só quando inequívoco e ganho (com roteiro), últimas mensagens com autor calculado pelo banco, texto cortado com sinal explícito de corte e elegibilidade temporal por trilha. Sem horários, telefones, nomes, papel ou permissão. Só service_role e só com o portão do aplicador aberto.';
+  'Conversas + IA (extrator): contexto de LEITURA para propor mudanças ao aplicador — situação do atendimento, caso só quando inequívoco e ganho (com roteiro), últimas mensagens com autor calculado pelo banco, texto cortado com sinal explícito de corte e elegibilidade temporal por trilha. Sem horários, telefones, nomes, papel ou permissão. Só service_role e só com o portão de leitura do extrator aberto (independente do portão do aplicador).';
 
 revoke all on function public.get_status_automation_context(uuid, uuid, integer) from public, anon, authenticated;
 grant execute on function public.get_status_automation_context(uuid, uuid, integer) to service_role;

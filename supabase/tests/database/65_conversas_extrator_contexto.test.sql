@@ -1,6 +1,7 @@
 -- pgTAP — Conversas + IA: contexto do EXTRATOR (get_status_automation_context).
 --
--- Prova: só o processamento interno (service_role) e só com o portão do aplicador aberto; outro escritório é
+-- Prova: só o processamento interno (service_role) e só com o portão de LEITURA do extrator aberto — separado do
+-- portão do aplicador: o aplicador aberto não abre a leitura, e a leitura funciona com o aplicador fechado; outro escritório é
 -- inexistente; só mensagens da própria conversa, em ordem, com autor calculado pelo banco, texto cortado com sinal explícito de corte e
 -- elegibilidade temporal por trilha (decisão humana); caso só quando inequívoco e ganho (com roteiro), senão o
 -- motivo; nenhum horário, telefone, nome, papel ou permissão; nada é gravado.
@@ -8,7 +9,7 @@
 -- Fixtures do seed: ana=owner no Escritório Um; bruno=owner no Escritório Dois. Dados sintéticos.
 
 begin;
-select plan(41);
+select plan(49);
 
 \set ana    '20000000-0000-0000-0000-000000000001'
 \set bruno  '20000000-0000-0000-0000-000000000002'
@@ -150,11 +151,24 @@ select ok(
   'o contexto é só do processamento interno (service_role)');
 select ok((select p.prosecdef and p.proconfig = array['search_path=""'] from pg_proc p
   where p.oid = 'public.get_status_automation_context(uuid,uuid,integer)'::regprocedure), 'SECURITY DEFINER com search_path vazio');
-select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'automation_disabled', 'portão fechado: o contexto também é recusado');
+select is(pg_temp.n('select count(*) from public.status_extractor_read_gate where singleton and not enabled'), 1::bigint,
+  'portão de leitura do extrator: nasce fechado');
+select ok((select relrowsecurity and relforcerowsecurity from pg_class where oid = 'public.status_extractor_read_gate'::regclass)
+  and not has_table_privilege('service_role', 'public.status_extractor_read_gate', 'select')
+  and not has_table_privilege('service_role', 'public.status_extractor_read_gate', 'update')
+  and not has_table_privilege('authenticated', 'public.status_extractor_read_gate', 'select'),
+  'portão de leitura: RLS forçada e sem privilégio para service_role nem authenticated (só comando direto no banco)');
+select throws_ok($q$update public.status_extractor_read_gate set enabled = true, enabled_at = now()$q$, '23514', null,
+  'portão de leitura: abrir exige activation_ref');
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'portão de leitura fechado: o contexto é recusado');
+update public.status_track_automation_gate set enabled = true, enabled_at = now(), activation_ref = 'teste-pgtap-65-aplicador';
+select is(pg_temp.ctx(:'ws_um', :'kx') ->> 'erro', 'extractor_disabled', 'o portão do APLICADOR aberto não abre a leitura do extrator');
+update public.status_track_automation_gate set enabled = false, enabled_at = null, activation_ref = null;
 select is(pg_temp.u(:'ana', format($q$select get_status_automation_context(%L, %L, 30)$q$, :'ws_um', :'kx')) ->> 'erro',
   'permission denied for function get_status_automation_context', 'usuário autenticado não lê o contexto');
 
-update public.status_track_automation_gate set enabled = true, enabled_at = now(), activation_ref = 'teste-pgtap-63';
+-- Só a LEITURA abre; o aplicador continua fechado até o fim do arquivo.
+update public.status_extractor_read_gate set enabled = true, enabled_at = now(), activation_ref = 'teste-pgtap-65';
 select pg_temp.n('select (select count(*) from public.status_tracks) + (select count(*) from public.status_track_automation_decisions)') as antes \gset
 
 select is(pg_temp.ctx(:'ws_um', :'kz') ->> 'erro', 'target_not_found', 'conversa de outro escritório: inexistente');
@@ -251,6 +265,33 @@ select is(pg_temp.ctx(:'ws_um', :'kw') #>> '{messages,0,eligible_case}', 'false'
 
 select is(pg_temp.n('select (select count(*) from public.status_tracks) + (select count(*) from public.status_track_automation_decisions)'),
   (:'antes')::bigint + 2, 'o contexto não grava nada (só a decisão humana e o roteiro do teste criaram trilhas)');
+
+-- =====================================================================
+-- 4) Leitura aberta, aplicador fechado: o contexto sai, e o aplicador recusa sem gravar
+-- =====================================================================
+
+select is(pg_temp.n('select count(*) from public.status_track_automation_gate where singleton and not enabled'), 1::bigint,
+  'o portão do aplicador continua fechado');
+select ok(pg_temp.ctx(:'ws_um', :'kx') ->> 'conversation_id' = :'kx', 'com o aplicador fechado, o extrator lê o contexto');
+select pg_temp.n('select (select count(*) from public.status_tracks) + (select count(*) from public.status_track_automation_decisions) + (select count(*) from public.audit_logs)') as antes2 \gset
+create function pg_temp.svc(p_sql text) returns jsonb language plpgsql as $f$
+declare v jsonb;
+begin
+  execute 'set local role service_role';
+  execute p_sql into v;
+  execute 'reset role';
+  return v;
+exception when others then
+  execute 'reset role';
+  return jsonb_build_object('erro', sqlerrm);
+end;
+$f$;
+select is(
+  pg_temp.svc(format($q$select public.apply_status_track_automation(%L, %L, 'set_status', 'attendance', null, 'em_atendimento', null, 1, array[%L]::uuid[], gen_random_uuid(), 'extrator-teste:1')$q$,
+    :'ws_um', :'kx', :'m1')) ->> 'erro',
+  'automation_disabled', 'aplicador fechado: a proposta é recusada');
+select is(pg_temp.n('select (select count(*) from public.status_tracks) + (select count(*) from public.status_track_automation_decisions) + (select count(*) from public.audit_logs)'),
+  (:'antes2')::bigint, 'aplicador fechado: nenhuma trilha, decisão ou auditoria gravada');
 
 select * from finish();
 rollback;
