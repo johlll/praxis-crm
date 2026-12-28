@@ -45,7 +45,7 @@ create table public.whatsapp_webhook_discards (
   environment public.whatsapp_environment not null,
   provider public.whatsapp_provider not null,
   discard_day date not null,
-  reason text not null check (reason in ('other_number', 'routing_unverified', 'out_of_scope')),
+  reason text not null check (reason in ('other_number', 'routing_unverified', 'type_not_allowed', 'out_of_scope')),
   discard_count bigint not null default 0 check (discard_count >= 0),
   last_discarded_at timestamptz not null,
   primary key (channel_id, discard_day, reason),
@@ -124,7 +124,7 @@ declare
   v_env public.whatsapp_environment := private.require_whatsapp_environment();
   v_channel public.whatsapp_channels := private.whatsapp_inbox_receiving_channel(p_channel_id, p_workspace_id, p_provider, p_routing_key, v_env);
 begin
-  if p_reason is null or p_reason not in ('other_number', 'routing_unverified') then
+  if p_reason is null or p_reason not in ('other_number', 'routing_unverified', 'type_not_allowed') then
     raise exception 'invalid_discard_reason';
   end if;
   perform private.whatsapp_count_inbox_discard(v_channel, p_reason);

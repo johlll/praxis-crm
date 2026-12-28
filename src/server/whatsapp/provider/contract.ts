@@ -198,8 +198,10 @@ export type InspectRoutingResult =
       ok: false;
       /** `routing_required`: o tipo exige conta e número e eles não vieram
        * (ou vieram malformados). O destino não está comprovado: nada é
-       * gravado, só o contador `routing_unverified`, e o provedor recebe 200. */
-      reason: "unverified_body" | "invalid_json" | "routing_required";
+       * gravado, só o contador `routing_unverified`, e o provedor recebe 200.
+       * `type_not_allowed`: tipo fora da lista fechada do adaptador; idem,
+       * contador `type_not_allowed`. */
+      reason: "unverified_body" | "invalid_json" | "routing_required" | "type_not_allowed";
     };
 
 // ---------------------------------------------------------------------

@@ -26,6 +26,12 @@ O modo de observação é essa leitura sem efeito comercial, garantida no banco.
    grupo, histórico, mensagem de sistema e status de outro produto — **exige** conta e número válidos, em qualquer
    modo: a assinatura prova que veio da YCloud, mas não o destino. Sem eles, nada é guardado: contador
    `routing_unverified` e 200 (a YCloud reenvia até 7 vezes quando a resposta não é 2xx).
+   **Lista fechada**: só são guardados os tipos que o adaptador declara, cada um com o destino exigido — mensagem
+   recebida (`to`), eco e mensagem criada no aparelho (`from`), status (`from`), histórico com mensagem, eventos da
+   conta (WABA) e do número (número + WABA). Qualquer outro tipo — grupo no formato próprio
+   (`whatsapp.group.inbound_message.received`), eco de agente (`whatsapp.echo_message.created`), modelos, chamadas,
+   contatos, desconhecidos — não é guardado em nenhum modo: contador `type_not_allowed` e 200. Isso troca a regra
+   da B3.2b, que guardava tipo desconhecido com envelope válido.
 2. **Escopo da observação, no banco.** Em `observation`, `whatsapp_inbox_store` aceita só eventos de conversa —
    mensagem recebida de texto ou mídia fora de grupo, eco do aparelho, mensagem criada no aparelho e status do
    WhatsApp — e só quando a aplicação os marca como de conversa (`p_conversation_event = true`). Mensagem de
@@ -59,17 +65,18 @@ telefone, texto ou corpo. RLS forçada; ninguém além do banco escreve; ningué
 
 ## Provas
 
-- pgTAP `69_whatsapp_modo_observacao` (82 verificações): estrutura e permissões; troca (papéis, modo inválido,
+- pgTAP `69_whatsapp_modo_observacao` (84 verificações): estrutura e permissões; troca (papéis, modo inválido,
   ambiente, auditoria, repetição); envio (não liga, não reserva, reserva anterior rejeitada); gravação (conversa
   guardada com o modo, grupo/sem marcação/conta/histórico descartados sem linha, contador, reentrega duplicada e em
   conflito, canal completo sem filtro); descarte por outro número; efeitos sem nada comercial (remetente novo,
   telefone de contato existente, eco); vínculo existente preservado; troca com evento pendente nos dois sentidos;
   volta ao completo; troca de número guardada no completo ou em observação e processada em observação, com a conversa
-  vinculada intacta (telefone, vínculos, revisão) e nenhuma identidade nova; descarte `routing_unverified`. Provas
+  vinculada intacta (telefone, vínculos, revisão) e nenhuma identidade nova; descartes `routing_unverified` e
+  `type_not_allowed`. Provas
   reversas: sem as guardas dos efeitos de mensagem, 13 verificações falham; sem a guarda da troca de número, 5.
-- Vitest `whatsapp-modo-observacao` (27) e a seção 7 de `b3-2c-rota-webhook` (pela rota, com eventos fictícios
-  assinados do simulador e da YCloud: outro número e roteamento incompleto → 200, zero gravação, zero evento
-  interno; descarte do banco → 200, zero evento): roteamento do YCloud por tipo e do simulador; descarte de outro número
+- Vitest `whatsapp-modo-observacao` (29) e a seção 7 de `b3-2c-rota-webhook` (pela rota, com eventos fictícios
+  assinados do simulador e da YCloud: outro número, roteamento incompleto, grupo no formato próprio e eco de agente →
+  200, zero gravação, zero evento interno; descarte do banco → 200, zero evento; o próprio número como controle): roteamento do YCloud por tipo e do simulador; descarte de outro número
   (mensagem, eco, status, conta de outra WABA, simulador) sem nenhum conteúdo enviado ao banco; marcação de
   conversa; resposta `discarded` do banco; falhas fechadas; troca de modo pela aplicação.
 - Suítes existentes ajustadas só no necessário (assinatura nova da gravação, modo na linha segura do canal).

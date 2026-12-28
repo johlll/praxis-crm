@@ -20,7 +20,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { FICT, inboundGroup, inboundText, signedHeaders } from "../support/ycloud-fixtures";
+import { agentEcho, FICT, inboundGroup, inboundText, signedHeaders } from "../support/ycloud-fixtures";
 
 const { rpcMock, publishMock } = vi.hoisted(() => ({ rpcMock: vi.fn(), publishMock: vi.fn() }));
 
@@ -648,6 +648,34 @@ describe("7. outro número ou roteamento incompleto: 200, nada guardado, nenhum 
       expect(result.status).toBe(200);
       expect(calls("whatsapp_inbox_store")).toHaveLength(0);
       expect(discards()).toEqual(["routing_unverified"]);
+      expect(publishMock).not.toHaveBeenCalled();
+    });
+
+    const groupOwnFormat = {
+      id: "evt_ficticio_group_own_0001",
+      type: "whatsapp.group.inbound_message.received",
+      apiVersion: "v2",
+      createTime: "2026-12-28T12:00:00.000Z",
+      whatsappInboundMessage: {
+        id: "650000000000000000000g01",
+        wabaId: FICT.wabaId,
+        from: FICT.customerPhone,
+        to: FICT.businessPhone,
+        groupId: "grupo-ficticio-0001",
+        type: "text",
+        text: { body: "Mensagem fictícia de grupo" },
+      },
+    };
+
+    it.each([
+      ["grupo no formato próprio (whatsapp.group.inbound_message.received)", groupOwnFormat],
+      ["eco de agente (whatsapp.echo_message.created)", agentEcho],
+    ])("%s: 200, nada guardado, nenhum evento", async (_label, event) => {
+      const result = await postYCloud(event);
+      expect(result.status).toBe(200);
+      expect(result.json).toEqual({ status: "received" });
+      expect(calls("whatsapp_inbox_store")).toHaveLength(0);
+      expect(discards()).toEqual(["type_not_allowed"]);
       expect(publishMock).not.toHaveBeenCalled();
     });
   });

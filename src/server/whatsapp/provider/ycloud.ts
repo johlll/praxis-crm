@@ -472,7 +472,8 @@ function inspectYCloudEnvelope(json: unknown): InspectEnvelopeResult {
 
 /**
  * Roteamento mínimo (modo de observação): só a conta (`wabaId`) e o número do
- * escritório, no lugar fixo de cada tipo, como a normalização os lê. Todo tipo
+ * escritório, no lugar fixo de cada tipo, como a normalização os lê. Só os
+ * tipos listados aqui podem ser guardados (lista fechada); todo tipo
  * que carrega mensagem (inclusive grupo, histórico, sistema e status de outro
  * produto) EXIGE conta e número válidos, em qualquer modo: sem eles, o destino
  * não está comprovado e nada é guardado. É de conversa só a mensagem recebida
@@ -512,8 +513,8 @@ function inspectYCloudRouting(json: unknown): InspectRoutingResult {
       const outbound = json.whatsappMessage;
       if (isObj(inbound)) return required(inbound.wabaId, inbound.to, false);
       if (isObj(outbound)) return required(outbound.wabaId, outbound.from, false);
-      // Só progresso, sem mensagem: nada de conversa a rotear.
-      return { ok: true, routing: { routingKey: null, accountRef: null, conversation: false } };
+      // Só progresso, sem mensagem: nenhum destino a comprovar.
+      return { ok: false, reason: "routing_required" };
     }
   }
   if (typeof type === "string" && BUSINESS_ACCOUNT_CODE[type] !== undefined) {
@@ -527,8 +528,10 @@ function inspectYCloudRouting(json: unknown): InspectRoutingResult {
     if (key === null) return { ok: false, reason: "routing_required" };
     return { ok: true, routing: { routingKey: key, accountRef: phone.wabaId as string, conversation: false } };
   }
-  // Tipo sem número conhecido (modelos, chamadas, desconhecidos): fora da conversa.
-  return { ok: true, routing: { routingKey: null, accountRef: null, conversation: false } };
+  // Lista FECHADA: qualquer outro tipo (grupo no formato próprio, eco de
+  // agente, modelos, chamadas, contatos, desconhecidos) pode trazer conteúdo
+  // sem destino comprovável e não é guardado, em nenhum modo.
+  return { ok: false, reason: "type_not_allowed" };
 }
 
 // ---------------------------------------------------------------------

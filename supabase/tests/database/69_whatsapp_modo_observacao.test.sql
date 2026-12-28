@@ -15,7 +15,7 @@
 -- Tudo fictício: nenhum telefone, BSUID ou identidade real.
 
 begin;
-select plan(82);
+select plan(84);
 
 \set ana     '20000000-0000-0000-0000-000000000001'
 \set bruno   '20000000-0000-0000-0000-000000000002'
@@ -413,6 +413,7 @@ select is(
 set local role service_role;
 select whatsapp_inbox_record_discard(:'ch_o'::uuid, :'ws_um'::uuid, 'simulated', 'obs-o', 'other_number') ->> 'outcome' as d1 \gset
 select whatsapp_inbox_record_discard(:'ch_o'::uuid, :'ws_um'::uuid, 'simulated', 'obs-o', 'routing_unverified') ->> 'reason' as d2 \gset
+select whatsapp_inbox_record_discard(:'ch_o'::uuid, :'ws_um'::uuid, 'simulated', 'obs-o', 'type_not_allowed') ->> 'reason' as d3 \gset
 select throws_ok(
   format($i$ select whatsapp_inbox_record_discard(%L::uuid, %L::uuid, 'simulated', 'obs-o', null) $i$, :'ch_o', :'ws_um'),
   'P0001', 'invalid_discard_reason', 'motivo nulo: recusado'
@@ -430,6 +431,8 @@ select is(:'d1'::text, 'discarded', 'outro número: registrado como descarte');
 select is(pg_temp.descartes('other_number'), '1', 'outro número: contador próprio');
 select is(:'d2'::text, 'routing_unverified', 'roteamento não comprovado: registrado como descarte');
 select is(pg_temp.descartes('routing_unverified'), '1', 'roteamento não comprovado: contador próprio');
+select is(:'d3'::text, 'type_not_allowed', 'tipo fora da lista fechada: registrado como descarte');
+select is(pg_temp.descartes('type_not_allowed'), '1', 'tipo fora da lista fechada: contador próprio');
 set local role authenticated;
 select is(
   pg_temp.txt(format($$select public.whatsapp_inbox_record_discard(%L::uuid, %L::uuid, 'simulated', 'obs-o', 'other_number')::text$$, :'ch_o', :'ws_um')) like 'ERRO:42501%',

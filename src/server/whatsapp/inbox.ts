@@ -174,7 +174,10 @@ function accountOf(routingKey: string): string | null {
 }
 
 /** Descarte sem conteúdo: só um contador agregado por canal, dia e motivo. */
-async function recordInboxDiscard(channel: ResolvedWhatsAppChannelContext, reason: "other_number" | "routing_unverified"): Promise<void> {
+async function recordInboxDiscard(
+  channel: ResolvedWhatsAppChannelContext,
+  reason: "other_number" | "routing_unverified" | "type_not_allowed",
+): Promise<void> {
   const admin = createWhatsAppAdminSupabaseClient();
   const { error } = await admin.rpc("whatsapp_inbox_record_discard", { ...channelArgs(channel), p_reason: reason });
   if (error) throw toInboxError(error);
@@ -196,7 +199,8 @@ async function recordInboxDiscard(channel: ResolvedWhatsAppChannelContext, reaso
  *    canal. Evento de OUTRO número (ou, para evento da conta, de outra WABA)
  *    não é guardado de jeito nenhum: só soma um contador e volta
  *    `discarded`. Tipo que carrega mensagem sem conta e número válidos
- *    também (contador `routing_unverified`);
+ *    também (contador `routing_unverified`), e tipo fora da lista fechada do
+ *    adaptador (contador `type_not_allowed`);
  *  - o banco recebe se o evento é de conversa e, conforme o modo do canal,
  *    pode descartá-lo também (`discarded`, fora do escopo da observação).
  * `discarded` não tem entrada na inbox (`inboxId` null).
@@ -225,9 +229,10 @@ export async function storeWhatsAppWebhookDelivery(params: {
   if (!routed.ok) {
     if (routed.reason === "unverified_body") throw new WhatsAppInboxError("unverified_body");
     if (routed.reason === "invalid_json") throw new WhatsAppInboxError("invalid_payload");
-    // Autêntico, mas o destino (conta e número) não está comprovado: nada é
-    // guardado; só o contador. 200 para o provedor não reenviar.
-    await recordInboxDiscard(channel, "routing_unverified");
+    // Autêntico, mas o tipo não está na lista fechada ou o destino (conta e
+    // número) não está comprovado: nada é guardado; só o contador. 200 para o
+    // provedor não reenviar.
+    await recordInboxDiscard(channel, routed.reason === "type_not_allowed" ? "type_not_allowed" : "routing_unverified");
     return { outcome: "discarded", inboxId: null };
   }
   const { routing } = routed;

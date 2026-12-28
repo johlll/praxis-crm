@@ -19,11 +19,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VerifiedWebhookBody } from "@/server/whatsapp/provider/contract";
 
 import {
+  agentEcho,
   body,
   businessAccountUpdated,
   bytes,
   FICT,
   historyInbound,
+  historyProgressOnly,
   inboundGroup,
   inboundSystemNumberChange,
   inboundText,
@@ -138,6 +140,23 @@ const withInbound = (patch: Record<string, unknown>) => ({
 const storeCalls = () => rpcMock.mock.calls.filter(([name]) => name === "whatsapp_inbox_store");
 const discardCalls = () => rpcMock.mock.calls.filter(([name]) => name === "whatsapp_inbox_record_discard");
 
+/** Mensagem de grupo no formato PRÓPRIO da YCloud (tipo separado), fictícia. */
+const GROUP_OWN_FORMAT = {
+  id: "evt_ficticio_group_own_0001",
+  type: "whatsapp.group.inbound_message.received",
+  apiVersion: "v2",
+  createTime: "2026-12-28T12:00:00.000Z",
+  whatsappInboundMessage: {
+    id: "650000000000000000000g01",
+    wabaId: FICT.wabaId,
+    from: FICT.customerPhone,
+    to: FICT.businessPhone,
+    groupId: "grupo-ficticio-0001",
+    type: "text",
+    text: { body: "Mensagem fictícia de grupo" },
+  },
+};
+
 const SIM_INBOUND = {
   type: "message.inbound",
   id: "evt-sim-observacao-1",
@@ -202,10 +221,14 @@ describe("1. inspectRouting do YCloud", () => {
     expect(yRouting(phoneNumberQuality)).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: FICT.wabaId, conversation: false } });
   });
 
-  it("modelo e tipo desconhecido: sem número, fora da conversa", () => {
-    for (const event of [templateReviewed, unknownType]) {
-      expect(yRouting(event)).toEqual({ ok: true, routing: { routingKey: null, accountRef: null, conversation: false } });
+  it("lista fechada: grupo no formato próprio, eco de agente, modelo e tipo desconhecido não são aceitos", () => {
+    for (const event of [GROUP_OWN_FORMAT, agentEcho, templateReviewed, unknownType]) {
+      expect(yRouting(event)).toEqual({ ok: false, reason: "type_not_allowed" });
     }
+  });
+
+  it("histórico só de progresso (sem mensagem): destino não comprovado", () => {
+    expect(yRouting(historyProgressOnly)).toEqual({ ok: false, reason: "routing_required" });
   });
 
   it("tipo de conversa sem conta ou sem número: recusado", () => {
@@ -300,6 +323,19 @@ describe("3. gravação com o roteamento conferido", () => {
     }
     expect(storeCalls()).toHaveLength(0);
     expect(discardCalls().map(([, args]) => (args as Record<string, unknown>).p_reason)).toEqual(["routing_unverified", "routing_unverified"]);
+  });
+
+  it("tipo fora da lista fechada (grupo no formato próprio, eco de agente): só o contador, nada guardado", async () => {
+    const { storeWhatsAppWebhookDelivery } = await loadInbox();
+    handlers.whatsapp_inbox_record_discard = () => ({ data: { outcome: "discarded", reason: "type_not_allowed" }, error: null });
+    const { context } = await managedContext("ycloud");
+    for (const event of [GROUP_OWN_FORMAT, agentEcho]) {
+      expect(
+        await storeWhatsAppWebhookDelivery({ channel: context, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(event) }),
+      ).toEqual({ outcome: "discarded", inboxId: null });
+    }
+    expect(storeCalls()).toHaveLength(0);
+    expect(discardCalls().map(([, args]) => (args as Record<string, unknown>).p_reason)).toEqual(["type_not_allowed", "type_not_allowed"]);
   });
 
   it("mensagem de sistema do próprio número: guardada, marcada como NÃO conversa", async () => {
