@@ -174,7 +174,7 @@ function accountOf(routingKey: string): string | null {
 }
 
 /** Descarte sem conteúdo: só um contador agregado por canal, dia e motivo. */
-async function recordInboxDiscard(channel: ResolvedWhatsAppChannelContext, reason: "other_number"): Promise<void> {
+async function recordInboxDiscard(channel: ResolvedWhatsAppChannelContext, reason: "other_number" | "routing_unverified"): Promise<void> {
   const admin = createWhatsAppAdminSupabaseClient();
   const { error } = await admin.rpc("whatsapp_inbox_record_discard", { ...channelArgs(channel), p_reason: reason });
   if (error) throw toInboxError(error);
@@ -195,7 +195,8 @@ async function recordInboxDiscard(channel: ResolvedWhatsAppChannelContext, reaso
  *  - o roteamento mínimo do evento (`inspectRouting`) é conferido com o do
  *    canal. Evento de OUTRO número (ou, para evento da conta, de outra WABA)
  *    não é guardado de jeito nenhum: só soma um contador e volta
- *    `discarded`. O tipo que exige número e não o traz é payload inválido;
+ *    `discarded`. Tipo que carrega mensagem sem conta e número válidos
+ *    também (contador `routing_unverified`);
  *  - o banco recebe se o evento é de conversa e, conforme o modo do canal,
  *    pode descartá-lo também (`discarded`, fora do escopo da observação).
  * `discarded` não tem entrada na inbox (`inboxId` null).
@@ -223,7 +224,11 @@ export async function storeWhatsAppWebhookDelivery(params: {
   const routed = params.adapter.inspectRouting(params.verified);
   if (!routed.ok) {
     if (routed.reason === "unverified_body") throw new WhatsAppInboxError("unverified_body");
-    throw new WhatsAppInboxError("invalid_payload");
+    if (routed.reason === "invalid_json") throw new WhatsAppInboxError("invalid_payload");
+    // Autêntico, mas o destino (conta e número) não está comprovado: nada é
+    // guardado; só o contador. 200 para o provedor não reenviar.
+    await recordInboxDiscard(channel, "routing_unverified");
+    return { outcome: "discarded", inboxId: null };
   }
   const { routing } = routed;
   const otherNumber =

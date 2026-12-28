@@ -472,9 +472,14 @@ function inspectYCloudEnvelope(json: unknown): InspectEnvelopeResult {
 
 /**
  * Roteamento mínimo (modo de observação): só a conta (`wabaId`) e o número do
- * escritório, no lugar fixo de cada tipo, como a normalização os lê. Nenhum
- * outro campo é validado aqui: conteúdo malformado de um evento do PRÓPRIO
- * canal continua sendo guardado e tratado depois, como na B3.2b.
+ * escritório, no lugar fixo de cada tipo, como a normalização os lê. Todo tipo
+ * que carrega mensagem (inclusive grupo, histórico, sistema e status de outro
+ * produto) EXIGE conta e número válidos, em qualquer modo: sem eles, o destino
+ * não está comprovado e nada é guardado. É de conversa só a mensagem recebida
+ * de texto/mídia fora de grupo, o eco, a mensagem criada no aparelho e o status
+ * do WhatsApp — mensagem de sistema (troca de número) fica fora. Nenhum outro
+ * campo é validado aqui: conteúdo malformado de um evento do PRÓPRIO canal
+ * continua sendo guardado e tratado depois, como na B3.2b.
  */
 function inspectYCloudRouting(json: unknown): InspectRoutingResult {
   if (!isObj(json)) return { ok: false, reason: "routing_required" };
@@ -483,16 +488,13 @@ function inspectYCloudRouting(json: unknown): InspectRoutingResult {
     const key = routingOrNull(wabaId, phone);
     return key === null ? { ok: false, reason: "routing_required" } : { ok: true, routing: { routingKey: key, accountRef: null, conversation } };
   };
-  const optional = (wabaId: unknown, phone: unknown): InspectRoutingResult => ({
-    ok: true,
-    routing: { routingKey: routingOrNull(wabaId, phone), accountRef: null, conversation: false },
-  });
-
   switch (type) {
     case "whatsapp.inbound_message.received": {
       const m = isObj(json.whatsappInboundMessage) ? json.whatsappInboundMessage : {};
-      // Grupo fica fora da conversa (a normalização o ignora).
-      if (m.groupId !== undefined && m.groupId !== null) return optional(m.wabaId, m.to);
+      // Grupo (a normalização o ignora) e sistema (troca de número, que vira
+      // mudança de identidade) ficam fora da conversa.
+      if (m.groupId !== undefined && m.groupId !== null) return required(m.wabaId, m.to, false);
+      if (m.type === "system") return required(m.wabaId, m.to, false);
       return required(m.wabaId, m.to, true);
     }
     case "whatsapp.smb.message.echoes":
@@ -502,15 +504,16 @@ function inspectYCloudRouting(json: unknown): InspectRoutingResult {
     }
     case "whatsapp.message.updated": {
       const m = isObj(json.whatsappMessage) ? json.whatsappMessage : {};
-      if (m.bizType !== undefined && m.bizType !== null && m.bizType !== "" && m.bizType !== "whatsapp") return optional(m.wabaId, m.from);
+      if (m.bizType !== undefined && m.bizType !== null && m.bizType !== "" && m.bizType !== "whatsapp") return required(m.wabaId, m.from, false);
       return required(m.wabaId, m.from, true);
     }
     case "whatsapp.smb.history": {
       const inbound = json.whatsappInboundMessage;
       const outbound = json.whatsappMessage;
-      if (isObj(inbound)) return optional(inbound.wabaId, inbound.to);
-      if (isObj(outbound)) return optional(outbound.wabaId, outbound.from);
-      return optional(null, null);
+      if (isObj(inbound)) return required(inbound.wabaId, inbound.to, false);
+      if (isObj(outbound)) return required(outbound.wabaId, outbound.from, false);
+      // Só progresso, sem mensagem: nada de conversa a rotear.
+      return { ok: true, routing: { routingKey: null, accountRef: null, conversation: false } };
     }
   }
   if (typeof type === "string" && BUSINESS_ACCOUNT_CODE[type] !== undefined) {
@@ -525,7 +528,7 @@ function inspectYCloudRouting(json: unknown): InspectRoutingResult {
     return { ok: true, routing: { routingKey: key, accountRef: phone.wabaId as string, conversation: false } };
   }
   // Tipo sem número conhecido (modelos, chamadas, desconhecidos): fora da conversa.
-  return optional(null, null);
+  return { ok: true, routing: { routingKey: null, accountRef: null, conversation: false } };
 }
 
 // ---------------------------------------------------------------------

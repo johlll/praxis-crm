@@ -73,6 +73,11 @@ export type WhatsAppIdentityChangeResult =
         | "not_found";
     }
   | {
+      /** Canal (ou a entrada, quando chegou) em modo de observação: a troca
+       * não muda telefone, vínculo nem revisão; o banco concluiu a entrada. */
+      outcome: "observation_skipped";
+    }
+  | {
       /** A identidade anterior ainda não existe no canal: nada foi gravado
        * e o claim continua com quem chamou (reconciliação). */
       outcome: "identity_not_found";
@@ -106,6 +111,7 @@ const otherSchema = z
   .object({
     outcome: z.enum([
       "duplicate",
+      "observation_skipped",
       "identity_not_found",
       "identity_conflict",
       "effect_conflict",

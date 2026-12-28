@@ -197,7 +197,8 @@ export type InspectRoutingResult =
   | {
       ok: false;
       /** `routing_required`: o tipo exige conta e número e eles não vieram
-       * (ou vieram malformados). Tratado como payload inválido, sem gravar. */
+       * (ou vieram malformados). O destino não está comprovado: nada é
+       * gravado, só o contador `routing_unverified`, e o provedor recebe 200. */
       reason: "unverified_body" | "invalid_json" | "routing_required";
     };
 

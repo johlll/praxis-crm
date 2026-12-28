@@ -15,7 +15,7 @@
 -- Tudo fictício: nenhum telefone, BSUID ou identidade real.
 
 begin;
-select plan(73);
+select plan(82);
 
 \set ana     '20000000-0000-0000-0000-000000000001'
 \set bruno   '20000000-0000-0000-0000-000000000002'
@@ -158,6 +158,21 @@ exception when others then
 end
 $f$;
 
+-- Efeito de mudança de número (troca de telefone de uma identidade).
+create function pg_temp.idc(p_entry text, p_prev text, p_next text) returns jsonb language plpgsql as $f$
+declare
+  v jsonb;
+begin
+  execute 'set local role service_role';
+  v := public.whatsapp_effect_identity_change(split_part(p_entry, '|', 1)::uuid, split_part(p_entry, '|', 2)::uuid,
+    'phone_number', now(), p_prev, null, null, p_next, null, null, null);
+  execute 'reset role';
+  return coalesce(v, 'null'::jsonb);
+exception when others then
+  return jsonb_build_object('erro', sqlerrm);
+end
+$f$;
+
 -- Contagens comerciais (para provar "nada comercial mudou").
 create function pg_temp.com() returns text language sql as $f$
   select concat_ws('|',
@@ -253,6 +268,9 @@ select pg_temp.ap(pg_temp.claim(pg_temp.guarda(:'ch_o', 'obs-o', 'evt-link-1', '
   'pm-link-1', '+5511900069003') as rl1 \gset
 select is((:'rl1'::jsonb) ->> 'contact_created', 'true', 'modo completo: remetente novo vira contato, lead e oportunidade');
 select pg_temp.vinc(:'rl1'::jsonb) as vinc_antes \gset
+
+-- Troca de número guardada no modo completo, processada depois da troca.
+select pg_temp.guarda(:'ch_o', 'obs-o', 'evt-idc-1', 'whatsapp.inbound_message.received', true) ->> 'inbox_id' as idc1 \gset
 
 -- ---------------------------------------------------------------------
 -- 3) Troca de modo
@@ -394,6 +412,11 @@ select is(
 -- Descarte por outro número (decidido pela aplicação antes de cifrar).
 set local role service_role;
 select whatsapp_inbox_record_discard(:'ch_o'::uuid, :'ws_um'::uuid, 'simulated', 'obs-o', 'other_number') ->> 'outcome' as d1 \gset
+select whatsapp_inbox_record_discard(:'ch_o'::uuid, :'ws_um'::uuid, 'simulated', 'obs-o', 'routing_unverified') ->> 'reason' as d2 \gset
+select throws_ok(
+  format($i$ select whatsapp_inbox_record_discard(%L::uuid, %L::uuid, 'simulated', 'obs-o', null) $i$, :'ch_o', :'ws_um'),
+  'P0001', 'invalid_discard_reason', 'motivo nulo: recusado'
+);
 select throws_ok(
   format($i$ select whatsapp_inbox_record_discard(%L::uuid, %L::uuid, 'simulated', 'obs-o', 'out_of_scope') $i$, :'ch_o', :'ws_um'),
   'P0001', 'invalid_discard_reason', 'a aplicação só registra outro número'
@@ -405,6 +428,8 @@ select throws_ok(
 reset role;
 select is(:'d1'::text, 'discarded', 'outro número: registrado como descarte');
 select is(pg_temp.descartes('other_number'), '1', 'outro número: contador próprio');
+select is(:'d2'::text, 'routing_unverified', 'roteamento não comprovado: registrado como descarte');
+select is(pg_temp.descartes('routing_unverified'), '1', 'roteamento não comprovado: contador próprio');
 set local role authenticated;
 select is(
   pg_temp.txt(format($$select public.whatsapp_inbox_record_discard(%L::uuid, %L::uuid, 'simulated', 'obs-o', 'other_number')::text$$, :'ch_o', :'ws_um')) like 'ERRO:42501%',
@@ -446,6 +471,26 @@ select pg_temp.eco(pg_temp.claim(pg_temp.guarda(:'ch_o', 'obs-o', 'evt-eco-1', '
 select is((:'o1'::jsonb) ->> 'outcome', 'applied', 'eco: mensagem aplicada');
 select is(pg_temp.vinc(:'o1'::jsonb), '-|-|-|false', 'eco para telefone de contato: sem vínculo e sem revisão');
 select is(pg_temp.com(), :'com0', 'eco: nada comercial mudou');
+
+-- Troca de número em observação: nada muda na conversa vinculada.
+select pg_temp.idc(pg_temp.claim(:'idc1'), '+5511900069003', '+5511900069030') as ic1 \gset
+select is((:'ic1'::jsonb) ->> 'outcome', 'observation_skipped', 'troca de número guardada no completo e processada em observação: sem efeito');
+select is(
+  (select state from public.whatsapp_webhook_inbox where id = :'idc1'::uuid),
+  'processed', 'troca de número sem efeito: a entrada é concluída'
+);
+select pg_temp.idc(pg_temp.claim(pg_temp.guarda(:'ch_o', 'obs-o', 'evt-idc-2', 'whatsapp.inbound_message.received', true) ->> 'inbox_id'),
+  '+5511900069003', '+5511900069031') as ic2 \gset
+select is((:'ic2'::jsonb) ->> 'outcome', 'observation_skipped', 'troca de número guardada em observação: sem efeito');
+select is(
+  (select wa_id from public.conversations where id = ((:'rl1'::jsonb) ->> 'conversation_id')::uuid),
+  '+5511900069003', 'conversa vinculada: o telefone continua o mesmo'
+);
+select is(pg_temp.vinc(:'rl1'::jsonb), :'vinc_antes', 'conversa vinculada: vínculos e revisão iguais depois da troca de número');
+select is(
+  (select count(*)::int from public.whatsapp_identities where channel_id = :'ch_o'::uuid and phone_e164 in ('+5511900069030', '+5511900069031')),
+  0, 'troca de número em observação: nenhuma identidade com o número novo'
+);
 
 -- ---------------------------------------------------------------------
 -- 7) Troca de modo com evento pendente: vale o mais restritivo

@@ -20,6 +20,8 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { FICT, inboundGroup, inboundText, signedHeaders } from "../support/ycloud-fixtures";
+
 const { rpcMock, publishMock } = vi.hoisted(() => ({ rpcMock: vi.fn(), publishMock: vi.fn() }));
 
 vi.mock("@/server/whatsapp/admin/supabase", () => ({
@@ -551,5 +553,102 @@ describe("6. nada de conteúdo, id interno, routing key ou log", () => {
     const route = await loadRoute();
     expect(route.runtime).toBe("nodejs");
     expect(route.dynamic).toBe("force-dynamic");
+  });
+});
+
+// ---------------------------------------------------------------------
+// 7. Modo de observação: destino não comprovado ou de outro número
+//    (docs/decisoes/whatsapp-modo-observacao.md)
+// ---------------------------------------------------------------------
+
+describe("7. outro número ou roteamento incompleto: 200, nada guardado, nenhum evento", () => {
+  const discards = () => calls("whatsapp_inbox_record_discard").map(([, args]) => (args as Record<string, unknown>).p_reason);
+
+  beforeEach(() => {
+    handlers.whatsapp_inbox_record_discard = () => ({ data: { outcome: "discarded", reason: "other_number" }, error: null });
+  });
+
+  it("simulador, evento de outra routing key: só o contador", async () => {
+    const result = await post(bytes(simBody([{ ...INBOUND, routingKey: `${WABA}:+12025550188` }])));
+    expect(result.status).toBe(200);
+    expect(result.json).toEqual({ status: "received" });
+    expect(calls("whatsapp_inbox_store")).toHaveLength(0);
+    expect(discards()).toEqual(["other_number"]);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  it("simulador, evento sem routing key: roteamento não comprovado, só o contador", async () => {
+    const { routingKey: _routing, ...semRoteamento } = INBOUND;
+    const result = await post(bytes(simBody([semRoteamento])));
+    expect(result.status).toBe(200);
+    expect(calls("whatsapp_inbox_store")).toHaveLength(0);
+    expect(discards()).toEqual(["routing_unverified"]);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  it("o banco descarta fora do escopo da observação: 200 e nenhum evento", async () => {
+    handlers.whatsapp_inbox_store = () => ({ data: { outcome: "discarded", reason: "out_of_scope" }, error: null });
+    const result = await post(bytes(simBody([INBOUND])));
+    expect(result.status).toBe(200);
+    expect(result.json).toEqual({ status: "received" });
+    expect(calls("whatsapp_inbox_store")).toHaveLength(1);
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  describe("YCloud, eventos assinados", () => {
+    function ycloudChannelRow() {
+      const enc = encryptWhatsAppCredential(FICT.secret, {
+        environment: "preview",
+        workspaceId: WS,
+        channelId: CHANNEL,
+        provider: "ycloud",
+        purpose: "webhook_secret",
+      });
+      return { ...channelRow(), provider: "ycloud", ciphertext: enc.ciphertextBase64, key_version: enc.keyVersion };
+    }
+
+    beforeEach(() => {
+      vi.stubEnv("WHATSAPP_PROVIDER", "ycloud");
+      handlers.whatsapp_resolve_webhook_route = () => ({ data: [routeRow({ provider: "ycloud" })], error: null });
+      handlers.whatsapp_resolve_webhook_channel = () => ({ data: [ycloudChannelRow()], error: null });
+    });
+
+    async function postYCloud(event: unknown) {
+      const raw = bytes(JSON.stringify(event));
+      const headers = Object.fromEntries(signedHeaders(raw, { t: Math.floor(Date.now() / 1000) }).entries());
+      return post(raw, { provider: "ycloud", sign: false, headers });
+    }
+
+    const withMessage = (patch: Record<string, unknown>) => ({
+      ...inboundText,
+      whatsappInboundMessage: { ...inboundText.whatsappInboundMessage, ...patch },
+    });
+
+    it("mensagem do próprio número: guardada e publicada (controle)", async () => {
+      const result = await postYCloud(inboundText);
+      expect(result.status).toBe(200);
+      expect(calls("whatsapp_inbox_store")).toHaveLength(1);
+      expect(publishMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("mensagem para outro número: 200, nada guardado, nenhum evento", async () => {
+      const result = await postYCloud(withMessage({ to: "+12025550188" }));
+      expect(result.status).toBe(200);
+      expect(calls("whatsapp_inbox_store")).toHaveLength(0);
+      expect(discards()).toEqual(["other_number"]);
+      expect(publishMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["mensagem sem WABA", withMessage({ wabaId: undefined })],
+      ["mensagem sem número de destino", withMessage({ to: undefined })],
+      ["grupo sem número de destino", { ...inboundGroup, whatsappInboundMessage: { ...inboundGroup.whatsappInboundMessage, to: undefined } }],
+    ])("%s: 200, nada guardado, nenhum evento", async (_label, event) => {
+      const result = await postYCloud(event);
+      expect(result.status).toBe(200);
+      expect(calls("whatsapp_inbox_store")).toHaveLength(0);
+      expect(discards()).toEqual(["routing_unverified"]);
+      expect(publishMock).not.toHaveBeenCalled();
+    });
   });
 });

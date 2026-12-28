@@ -25,6 +25,7 @@ import {
   FICT,
   historyInbound,
   inboundGroup,
+  inboundSystemNumberChange,
   inboundText,
   NOW_MS,
   phoneNumberQuality,
@@ -156,9 +157,14 @@ describe("1. inspectRouting do YCloud", () => {
     expect(yRouting(inboundText)).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: null, conversation: true } });
   });
 
-  it("mensagem de grupo: com número, mas fora da conversa", () => {
-    const r = yRouting(inboundGroup);
-    expect(r.ok && r.routing.conversation).toBe(false);
+  it("mensagem de grupo: número exigido, mas fora da conversa", () => {
+    expect(yRouting(inboundGroup)).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: null, conversation: false } });
+    const semNumero = { ...inboundGroup, whatsappInboundMessage: { ...inboundGroup.whatsappInboundMessage, to: undefined } };
+    expect(yRouting(semNumero)).toEqual({ ok: false, reason: "routing_required" });
+  });
+
+  it("mensagem de sistema (troca de número): número exigido, fora da conversa", () => {
+    expect(yRouting(inboundSystemNumberChange)).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: null, conversation: false } });
   });
 
   it("eco e mensagem criada no aparelho: conta + número de origem, de conversa", () => {
@@ -171,14 +177,21 @@ describe("1. inspectRouting do YCloud", () => {
     expect(yRouting(statusUpdated("delivered"))).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: null, conversation: true } });
   });
 
-  it("status de outro produto (bizType): fora da conversa", () => {
-    const r = yRouting(statusUpdated("delivered", { bizType: "marketing_ficticio" }, "evt_ficticio_status_biz"));
-    expect(r.ok && r.routing.conversation).toBe(false);
+  it("status de outro produto (bizType): número exigido, fora da conversa", () => {
+    expect(yRouting(statusUpdated("delivered", { bizType: "marketing_ficticio" }, "evt_ficticio_status_biz"))).toEqual({
+      ok: true,
+      routing: { routingKey: YC_ROUTING, accountRef: null, conversation: false },
+    });
+    expect(yRouting(statusUpdated("delivered", { bizType: "marketing_ficticio", wabaId: undefined }, "evt_ficticio_status_biz2"))).toEqual({
+      ok: false,
+      reason: "routing_required",
+    });
   });
 
-  it("histórico: fora da conversa", () => {
-    const r = yRouting(historyInbound);
-    expect(r.ok && r.routing.conversation).toBe(false);
+  it("histórico com mensagem: número exigido, fora da conversa", () => {
+    expect(yRouting(historyInbound)).toEqual({ ok: true, routing: { routingKey: YC_ROUTING, accountRef: null, conversation: false } });
+    const semNumero = { ...historyInbound, whatsappInboundMessage: { ...historyInbound.whatsappInboundMessage, to: undefined } };
+    expect(yRouting(semNumero)).toEqual({ ok: false, reason: "routing_required" });
   });
 
   it("evento da conta: só a WABA, fora da conversa", () => {
@@ -275,13 +288,26 @@ describe("3. gravação com o roteamento conferido", () => {
     expect(storeCalls()[0]![1]).toMatchObject({ p_conversation_event: false, p_provider_event_type: "whatsapp.business_account.updated" });
   });
 
-  it("tipo de conversa sem número: payload inválido, nada pedido ao banco", async () => {
+  it("mensagem sem conta ou número: destino não comprovado, só o contador, nada guardado", async () => {
     const { storeWhatsAppWebhookDelivery } = await loadInbox();
+    handlers.whatsapp_inbox_record_discard = () => ({ data: { outcome: "discarded", reason: "routing_unverified" }, error: null });
     const { context } = await managedContext("ycloud");
-    await expect(
-      storeWhatsAppWebhookDelivery({ channel: context, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(withInbound({ wabaId: undefined })) }),
-    ).rejects.toMatchObject({ code: "invalid_payload" });
-    expect(rpcMock).not.toHaveBeenCalled();
+    const semNumero = { ...inboundGroup, whatsappInboundMessage: { ...inboundGroup.whatsappInboundMessage, to: undefined } };
+    for (const event of [withInbound({ wabaId: undefined }), semNumero]) {
+      expect(
+        await storeWhatsAppWebhookDelivery({ channel: context, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(event) }),
+      ).toEqual({ outcome: "discarded", inboxId: null });
+    }
+    expect(storeCalls()).toHaveLength(0);
+    expect(discardCalls().map(([, args]) => (args as Record<string, unknown>).p_reason)).toEqual(["routing_unverified", "routing_unverified"]);
+  });
+
+  it("mensagem de sistema do próprio número: guardada, marcada como NÃO conversa", async () => {
+    const { storeWhatsAppWebhookDelivery } = await loadInbox();
+    handlers.whatsapp_inbox_store = () => ({ data: { outcome: "inserted", inbox_id: INBOX_ID }, error: null });
+    const { context } = await managedContext("ycloud");
+    await storeWhatsAppWebhookDelivery({ channel: context, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(inboundSystemNumberChange) });
+    expect(storeCalls()[0]![1]).toMatchObject({ p_conversation_event: false });
   });
 
   it("mensagem do próprio número: guardada, marcada como conversa; grupo, marcado como não conversa", async () => {
