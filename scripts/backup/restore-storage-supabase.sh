@@ -14,8 +14,11 @@
 # O que faz (qualquer falha para tudo):
 #   1. o destino é https://<ref-novo>.supabase.co, nunca o ref de Production;
 #   2. valida SHA-256, conteúdo fechado do pacote, manifesto e cada objeto (tamanho e SHA-256);
-#   3. envia cada objeto SEM sobrescrever (um objeto que já exista no destino faz parar);
-#   4. baixa cada objeto de volta e confere o SHA-256; lista as pastas e confere a quantidade.
+#   3. ANTES de enviar qualquer coisa: o bucket precisa existir, ser privado e estar vazio em todas as
+#      pastas (listagem completa, com paginação);
+#   4. envia cada objeto SEM sobrescrever (um objeto que já exista no destino faz parar);
+#   5. baixa cada objeto de volta e confere o SHA-256; lista o bucket inteiro de novo e exige
+#      exatamente as chaves do manifesto, nem uma a mais nem uma a menos.
 # Só imprime códigos e contagens agregadas — nunca chave, nome de objeto ou conteúdo.
 set -euo pipefail
 umask 077
@@ -68,7 +71,7 @@ storage_bucket_ok "$BUCKET" || die "bucket_invalido" 64
 [ -f "$IDENTITY" ] || die "chave_privada_inexistente" 66
 [ -n "$CHECKSUM" ] || CHECKSUM="$PACKAGE.sha256"
 [ -f "$CHECKSUM" ] || die "checksum_inexistente" 66
-for tool in age jq curl tar gzip sha256sum awk mktemp; do need_tool "$tool"; done
+for tool in age jq curl tar gzip sha256sum awk mktemp sort cmp; do need_tool "$tool"; done
 
 read -r EXPECTED_HASH EXPECTED_NAME _ <"$CHECKSUM" || [ -n "$EXPECTED_HASH" ] || die "checksum_invalido" 65
 EXPECTED_NAME="${EXPECTED_NAME#\*}"
@@ -119,6 +122,44 @@ printf 'apikey: %s\nAuthorization: Bearer %s\n' "$SECRET" "$SECRET" >"$HDR"
 unset SECRET
 api() { curl -sS --fail-with-body --max-time 60 --proto '=https' -H @"$HDR" "$@"; }
 
+# Lista TODAS as chaves do bucket (todas as pastas, com paginação), uma por linha, ordenadas.
+PAGE="${RESTORE_STORAGE_PAGE_SIZE:-100}"
+[[ "$PAGE" =~ ^[0-9]+$ ]] && [ "$PAGE" -ge 1 ] && [ "$PAGE" -le 1000 ] || die "argumento_invalido" 64
+listar_tudo() { # $1 = arquivo de saída
+  local fila=("") pasta offset resp n
+  : >"$1.tmp"
+  while [ "${#fila[@]}" -gt 0 ]; do
+    pasta="${fila[0]}"
+    fila=("${fila[@]:1}")
+    offset=0
+    while :; do
+      resp="$(api -X POST -H 'Content-Type: application/json' \
+        --data "$(jq -cn --arg p "$pasta" --argjson l "$PAGE" --argjson o "$offset" \
+          '{prefix: $p, limit: $l, offset: $o, sortBy: {column: "name", order: "asc"}}')" \
+        "$BASE/object/list/$BUCKET" 2>"$ERR")" || return 1
+      printf '%s' "$resp" | jq -e 'type == "array"' >/dev/null 2>&1 || return 1
+      n="$(printf '%s' "$resp" | jq 'length')"
+      printf '%s' "$resp" | jq -r --arg p "$pasta" \
+        '.[] | select(.id != null) | (if $p == "" then .name else $p + "/" + .name end)' >>"$1.tmp"
+      while IFS= read -r sub; do
+        [ -n "$sub" ] && fila+=("$sub")
+      done < <(printf '%s' "$resp" | jq -r --arg p "$pasta" \
+        '.[] | select(.id == null) | (if $p == "" then .name else $p + "/" + .name end)')
+      [ "$n" -lt "$PAGE" ] && break
+      offset=$((offset + PAGE))
+    done
+  done
+  LC_ALL=C sort "$1.tmp" >"$1" && rm -f "$1.tmp"
+}
+
+# Antes do primeiro envio: o bucket precisa existir (o restore-supabase.sh o cria), ser PRIVADO e estar VAZIO
+# em todas as pastas. Nada é enviado se qualquer uma dessas condições falhar.
+api -o "$WORK/bucket.json" "$BASE/bucket/$BUCKET" 2>"$ERR" >/dev/null || die "bucket_destino_ausente" 78
+jq -e '.public == false' "$WORK/bucket.json" >/dev/null 2>&1 || die "bucket_destino_publico" 77
+listar_tudo "$WORK/antes.txt" || die "validacao_listagem" 70
+[ ! -s "$WORK/antes.txt" ] || die "bucket_destino_nao_vazio" 78
+jq -r '.objects[].key' "$MAN" | LC_ALL=C sort >"$WORK/esperadas.txt"
+
 # Enviar sem sobrescrever (x-upsert: false): objeto já existente = destino não vazio.
 for ((i = 0; i < COUNT; i++)); do
   id="$(jq -r --argjson i "$i" '.objects[$i].id' "$MAN")"
@@ -141,13 +182,8 @@ for ((i = 0; i < COUNT; i++)); do
   [ "$(sha256_of "$WORK/conferencia")" = "$(jq -r --argjson i "$i" '.objects[$i].sha256' "$MAN")" ] || die "validacao_hash" 70
   rm -f "$WORK/conferencia"
 done
-LISTADOS=0
-while IFS= read -r pasta; do
-  n="$(api -X POST -H 'Content-Type: application/json' \
-        --data "$(jq -cn --arg p "$pasta" '{prefix: $p, limit: 1000, offset: 0}')" \
-        "$BASE/object/list/$BUCKET" 2>"$ERR" | jq '[.[] | select(.id != null)] | length')" || die "validacao_listagem" 70
-  LISTADOS=$((LISTADOS + n))
-done < <(jq -r '[.objects[].key | sub("/[^/]+$"; "")] | unique | .[]' "$MAN")
-[ "$LISTADOS" = "$COUNT" ] || die "validacao_quantidade" 70
+# Conjunto final: exatamente as chaves do manifesto, nenhuma a mais e nenhuma a menos, em todas as pastas.
+listar_tudo "$WORK/depois.txt" || die "validacao_listagem" 70
+cmp -s "$WORK/depois.txt" "$WORK/esperadas.txt" || die "validacao_conjunto" 70
 
 printf 'storage_supabase_restauracao_validada: bucket=%s objetos=%s bytes=%s\n' "$BUCKET" "$COUNT" "$TOTAL"

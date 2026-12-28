@@ -25,6 +25,9 @@
 # Só imprime códigos e contagens agregadas — nunca URL, senha, SQL ou dado.
 set -euo pipefail
 umask 077
+# Variáveis herdadas que o libpq usaria para desviar a conexão do destino conferido abaixo.
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGSYSCONFDIR PGOPTIONS PGTARGETSESSIONATTRS PGLOADBALANCEHOSTS PGPASSFILE \
+  PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
@@ -66,11 +69,16 @@ parse_database_url "$RESTORE_SUPABASE_DATABASE_URL" || die "destino_invalido" 64
 unset RESTORE_SUPABASE_DATABASE_URL
 HOST_LC="$(printf '%s' "$PGHOST" | tr '[:upper:]' '[:lower:]')"
 USER_LC="$(printf '%s' "$PGUSER" | tr '[:upper:]' '[:lower:]')"
-case "$HOST_LC" in
-  *.pooler.supabase.com) [ "$USER_LC" = "postgres.$CONFIRM_REF" ] || die "destino_recusado:ref_divergente" 77 ;;
-  "db.$CONFIRM_REF.supabase.co") [ "$USER_LC" = "postgres" ] || die "destino_invalido" 64 ;;
-  *) die "destino_recusado:nao_supabase" 77 ;;
-esac
+if [[ "$HOST_LC" =~ ^aws-[0-9]+-[a-z]{2}-[a-z]+-[0-9]+\.pooler\.supabase\.com$ ]]; then
+  [ "$USER_LC" = "postgres.$CONFIRM_REF" ] || die "destino_recusado:ref_divergente" 77
+elif [ "$HOST_LC" = "db.$CONFIRM_REF.supabase.co" ]; then
+  [ "$USER_LC" = "postgres" ] || die "destino_invalido" 64
+else
+  die "destino_recusado:nao_supabase" 77
+fi
+# Só o Session pooler (5432) ou a conexão direta, sempre no banco "postgres".
+[ "$PGPORT" = "5432" ] || die "destino_invalido" 64
+[ "$PGDATABASE" = "postgres" ] || die "destino_invalido" 64
 case "$HOST_LC$USER_LC" in *"$PROD_REF"*) die "destino_recusado:production" 77 ;; esac
 export PGSSLMODE=require
 
@@ -158,7 +166,7 @@ load_schema() { # $1 = arquivo
 # na carga) vai DENTRO da transação de cada arquivo de dados.
 load_data() { # $1 = arquivo
   { printf 'set local session_replication_role = replica;\n'; cat "$1"; } \
-    | psql -X -q -v ON_ERROR_STOP=1 --single-transaction >/dev/null 2>"$ERR" || die "restauracao_falhou:$(basename "$1")" 70
+    | psql -X -q -v ON_ERROR_STOP=1 --single-transaction -f - >/dev/null 2>"$ERR" || die "restauracao_falhou:$(basename "$1")" 70
 }
 load_schema "$SCHEMA_SQL"
 load_schema "$PKG/03-schema-auth-triggers.sql"
