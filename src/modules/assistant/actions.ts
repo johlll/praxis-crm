@@ -14,7 +14,9 @@ import { parseDashboardFilters } from "@/modules/dashboard/schema";
 import { scheduleAutomationRun } from "@/modules/automations/run";
 import { issueCardTicket, verifyCardTicket } from "@/server/assistant/card-ticket";
 import { buildDiagnosis } from "./diagnosis";
-import { simulatedInterpreter, type AssistantInterpreter } from "./interpreter";
+import { createAssistantAdminSupabaseClient } from "@/server/assistant/admin-supabase";
+import { chooseInterpreter, interpreterInfo } from "@/server/assistant/interpreter-choice";
+import type { InterpreterProposal } from "./interpreter";
 import {
   ASSISTANT_OPERATIONS,
   askAssistantSchema,
@@ -23,7 +25,7 @@ import {
   mergeDraft,
   missingFields,
 } from "./operations";
-import { mapMatches, questionFor, validateRegistration } from "./registration";
+import { contactKeys, EXACT_CONTACT_REASONS, mapMatches, questionFor, validateRegistration } from "./registration";
 import type { AssistantBlock, AssistantReply, ConfirmResult, RegistrationDraft } from "./types";
 
 /**
@@ -32,17 +34,19 @@ import type { AssistantBlock, AssistantReply, ConfirmResult, RegistrationDraft }
  * escritório vem sempre da sessão, nunca da mensagem.
  */
 
-const interpreter: AssistantInterpreter = simulatedInterpreter;
-const interpreterInfo = { id: interpreter.id, simulated: interpreter.simulated };
-
 const HELP =
   "Por enquanto eu faço duas coisas: mostro o que precisa da sua atenção hoje e cadastro uma pessoa com um caso. Experimente “O que precisa da minha atenção hoje?” ou “Cadastre Ana Ribeiro para um caso de regularização de imóvel”.";
 const NOTHING_SAVED = "Nada foi gravado.";
+const MODEL_UNAVAILABLE = "Não consegui interpretar sua mensagem agora (o serviço de IA não respondeu). Nada foi gravado. Tente de novo em instantes.";
+const MULTIPLE =
+  "Você pediu mais de uma coisa na mesma mensagem. Para eu não misturar os pedidos, mande um de cada vez: por exemplo, primeiro “O que precisa da minha atenção hoje?” e depois o cadastro. Nada foi gravado.";
+const MODEL_LIMIT =
+  "O limite diário de mensagens interpretadas por IA deste escritório foi atingido. Nada foi gravado. Volte a tentar amanhã ou fale com quem administra o Praxis.";
 
 const reply = (blocks: AssistantBlock[], pending: RegistrationDraft | null = null): AssistantReply => ({
   blocks,
   pending,
-  interpreter: interpreterInfo,
+  interpreter: interpreterInfo(),
 });
 
 const canRegister = (ctx: MembershipContext) =>
@@ -70,6 +74,21 @@ async function legalAreasOf(workspaceId: string): Promise<string[]> {
   }
 }
 
+/**
+ * Reserva uma chamada ao modelo pago no limite diário do escritório (contado no banco). Só o servidor reserva
+ * (service_role), com o escritório e a pessoa da sessão já validada e o limite da configuração do ambiente.
+ */
+async function reserveModelCall(ctx: MembershipContext, dailyLimit: number): Promise<boolean> {
+  const supabase = createAssistantAdminSupabaseClient();
+  const { data, error } = await supabase.rpc("assistant_reserve_model_call", {
+    p_workspace_id: ctx.workspaceId,
+    p_user_id: ctx.userId,
+    p_daily_limit: dailyLimit,
+  });
+  if (error) throw new DataLoadError("o limite diário do Assistente", error);
+  return data === true;
+}
+
 async function findMatches(workspaceId: string, draft: RegistrationDraft, phone: string | null, email: string | null) {
   const supabase = await createServerSupabaseClient();
   const { data, error } = await supabase.rpc("assistant_find_contact_matches", {
@@ -80,6 +99,36 @@ async function findMatches(workspaceId: string, draft: RegistrationDraft, phone:
   });
   if (error) throw new DataLoadError("as possíveis duplicidades do cadastro", error);
   return mapMatches(data);
+}
+
+/**
+ * Aviso ANTECIPADO de possível duplicidade, enquanto ainda falta a área: só com nome conhecido e coincidência
+ * EXATA de telefone ou e-mail (mesma consulta, normalização e permissões do cadastro). Nome parecido não
+ * antecipa nada. A decisão continua no cartão. Se a consulta falhar, segue só com a pergunta.
+ */
+async function earlyDuplicateNotice(
+  ctx: MembershipContext,
+  draft: RegistrationDraft,
+  missing: string[],
+): Promise<AssistantBlock[]> {
+  if (missing.includes("name")) return [];
+  const keys = contactKeys(ctx.workspaceId, draft);
+  if (!keys) return [];
+  let matches;
+  try {
+    matches = await findMatches(ctx.workspaceId, draft, keys.phone, keys.email);
+  } catch {
+    return [];
+  }
+  const exact = matches.filter((m) => m.reasons.some((r) => (EXACT_CONTACT_REASONS as readonly string[]).includes(r)));
+  if (exact.length === 0) return [];
+  const who = exact.map((m) => `${m.name} (${m.reasons.join(", ")})`).join("; ");
+  return [
+    {
+      type: "text",
+      text: `Encontrei ${exact.length === 1 ? "um contato que pode ser a mesma pessoa" : "contatos que podem ser a mesma pessoa"}: ${who}. Você decide no cartão, antes de gravar.`,
+    },
+  ];
 }
 
 /** Rascunho completo: procura duplicidade e, sem nenhuma, mostra o cartão para confirmar. */
@@ -131,14 +180,41 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
   if ("blocks" in s) return reply(s.blocks);
   const { ctx } = s;
 
-  let proposal = interpreter.interpret(text, { pending, legalAreas: [] });
-  if (proposal.operation === "propose_client_registration") {
-    proposal = interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
+  const interpreter = chooseInterpreter((dailyLimit) => reserveModelCall(ctx, dailyLimit));
+  let proposal: InterpreterProposal;
+  if (interpreter.simulated) {
+    // Simulação (grátis): só busca as áreas do escritório quando o pedido é de cadastro.
+    proposal = await interpreter.interpret(text, { pending, legalAreas: [] });
+    if (proposal.operation === "propose_client_registration") {
+      proposal = await interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
+    }
+  } else {
+    // Modelo pago: contexto mínimo montado ANTES e uma única chamada por mensagem.
+    proposal = await interpreter.interpret(text, { pending, legalAreas: await legalAreasOf(ctx.workspaceId) });
   }
 
-  if (proposal.operation === null || !isAssistantOperation(proposal.operation)) {
+  if (proposal.operation === null) {
+    if (proposal.reason === "unavailable") return reply([{ type: "error", text: MODEL_UNAVAILABLE }], pending);
+    if (proposal.reason === "limit") return reply([{ type: "error", text: MODEL_LIMIT }], pending);
+    if (proposal.reason === "multiple") return reply([{ type: "text", text: MULTIPLE }], pending);
+    if (proposal.reason === "unsupported") {
+      const missingNow = pending ? missingFields(pending) : [];
+      const head = proposal.action
+        ? `Ainda não consigo ${proposal.action} pelo Assistente. Nada foi alterado.`
+        : "Isso eu ainda não faço pelo Assistente. Nada foi alterado.";
+      if (pending && missingNow.length > 0) {
+        return reply([{ type: "question", text: `${head} O cadastro em andamento continua aberto: ${questionFor(missingNow, pending)}`, missing: missingNow }], pending);
+      }
+      return reply([{ type: "text", text: `${head} Por enquanto eu mostro o que precisa da sua atenção hoje e cadastro uma pessoa com um caso.` }], pending);
+    }
+    // Com cadastro aberto, uma resposta que não traz dado ("pode ser") mantém o rascunho e repete o que falta.
+    const stillMissing = pending ? missingFields(pending) : [];
+    if (pending && stillMissing.length > 0) {
+      return reply([{ type: "question", text: `Não entendi essa resposta. ${questionFor(stillMissing, pending)}`, missing: stillMissing }], pending);
+    }
     return reply([{ type: "text", text: HELP }], pending);
   }
+  if (!isAssistantOperation(proposal.operation)) return reply([{ type: "text", text: HELP }], pending);
 
   const operation = ASSISTANT_OPERATIONS[proposal.operation];
   const params = operation.params.safeParse(proposal.params);
@@ -160,7 +236,10 @@ export async function askAssistantAction(input: unknown): Promise<AssistantReply
       if (!canRegister(ctx)) return reply([{ type: "denied", text: deniedText(ctx) }]);
       const draft = mergeDraft(proposal.fresh ? null : pending, params.data as RegistrationDraft);
       const missing = missingFields(draft);
-      if (missing.length > 0) return reply([{ type: "question", text: questionFor(missing, draft), missing }], draft);
+      if (missing.length > 0) {
+        const notice = await earlyDuplicateNotice(ctx, draft, missing);
+        return reply([...notice, { type: "question", text: questionFor(missing, draft), missing }], draft);
+      }
       return proposalFor(ctx, draft);
     }
   }
