@@ -134,6 +134,35 @@ export type Database = {
           },
         ]
       }
+      assistant_model_calls: {
+        Row: {
+          calls: number
+          day: string
+          updated_at: string
+          workspace_id: string
+        }
+        Insert: {
+          calls?: number
+          day: string
+          updated_at?: string
+          workspace_id: string
+        }
+        Update: {
+          calls?: number
+          day?: string
+          updated_at?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "assistant_model_calls_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: false
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       assistant_requests: {
         Row: {
           actor_user_id: string
@@ -6163,6 +6192,14 @@ export type Database = {
         }
         Returns: Json
       }
+      assistant_reserve_model_call: {
+        Args: {
+          p_daily_limit: number
+          p_user_id: string
+          p_workspace_id: string
+        }
+        Returns: boolean
+      }
       begin_calendar_channel: {
         Args: {
           p_actor_user_id: string
@@ -6744,6 +6781,10 @@ export type Database = {
         Returns: Json
       }
       get_calendar_sync_health: {
+        Args: { p_workspace_id: string }
+        Returns: Json
+      }
+      get_calendar_sync_overview: {
         Args: { p_workspace_id: string }
         Returns: Json
       }
