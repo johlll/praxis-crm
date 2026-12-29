@@ -28,7 +28,7 @@ export const HEALTH_STALE_MS = 60 * 60_000;
 const minutesSince = (now: Date, iso: string) => Math.round((now.getTime() - Date.parse(iso)) / 60_000);
 
 /** "há N minutos" até 2 h; depois em horas e, passado 2 dias, em dias. */
-function ago(now: Date, iso: string): string {
+export function ago(now: Date, iso: string): string {
   const minutes = minutesSince(now, iso);
   if (minutes < 1) return "há menos de 1 minuto";
   if (minutes < 120) return `há ${minutes} ${minutes === 1 ? "minuto" : "minutos"}`;

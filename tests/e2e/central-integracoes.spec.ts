@@ -49,7 +49,7 @@ test.describe("Central de Integrações", () => {
     await page.reload({ waitUntil: "networkidle" });
     const list = page.getByRole("list", { name: "Integrações" });
     await expect(list.getByRole("listitem")).toHaveCount(6);
-    await expect(page.getByTestId("integration-state-google-agenda")).toHaveText("Não configurado neste ambiente");
+    await expect(page.getByTestId("integration-state-google-agenda")).toHaveText("Configuração pendente");
     await expect(page.getByTestId("integration-state-whatsapp")).toHaveText("Canal real não validado");
     await expect(page.getByTestId("integration-state-meta-ads")).toHaveText("Ainda não disponível");
     await expect(page.getByTestId("integration-state-google-ads")).toHaveText("Ainda não disponível");
