@@ -134,6 +134,35 @@ export type Database = {
           },
         ]
       }
+      assistant_model_calls: {
+        Row: {
+          calls: number
+          day: string
+          updated_at: string
+          workspace_id: string
+        }
+        Insert: {
+          calls?: number
+          day: string
+          updated_at?: string
+          workspace_id: string
+        }
+        Update: {
+          calls?: number
+          day?: string
+          updated_at?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "assistant_model_calls_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: false
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       assistant_requests: {
         Row: {
           actor_user_id: string
@@ -4205,6 +4234,102 @@ export type Database = {
           },
         ]
       }
+      status_extractor_batches: {
+        Row: {
+          candidate_count: number
+          claim_count: number
+          claimed_at: string
+          conversation_id: string
+          extractor_ref: string
+          finished_at: string | null
+          id: string
+          latest_message_created_at: string
+          latest_message_id: string
+          outcome: string | null
+          state: string
+          workspace_id: string
+        }
+        Insert: {
+          candidate_count: number
+          claim_count?: number
+          claimed_at?: string
+          conversation_id: string
+          extractor_ref: string
+          finished_at?: string | null
+          id?: string
+          latest_message_created_at: string
+          latest_message_id: string
+          outcome?: string | null
+          state: string
+          workspace_id: string
+        }
+        Update: {
+          candidate_count?: number
+          claim_count?: number
+          claimed_at?: string
+          conversation_id?: string
+          extractor_ref?: string
+          finished_at?: string | null
+          id?: string
+          latest_message_created_at?: string
+          latest_message_id?: string
+          outcome?: string | null
+          state?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "status_extractor_batches_conversation_fkey"
+            columns: ["workspace_id", "conversation_id"]
+            isOneToOne: false
+            referencedRelation: "conversations"
+            referencedColumns: ["workspace_id", "id"]
+          },
+          {
+            foreignKeyName: "status_extractor_batches_message_fkey"
+            columns: ["workspace_id", "latest_message_id"]
+            isOneToOne: false
+            referencedRelation: "messages"
+            referencedColumns: ["workspace_id", "id"]
+          },
+          {
+            foreignKeyName: "status_extractor_batches_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: false
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      status_extractor_read_grants: {
+        Row: {
+          activation_ref: string
+          enabled_at: string
+          expires_at: string
+          workspace_id: string
+        }
+        Insert: {
+          activation_ref: string
+          enabled_at?: string
+          expires_at: string
+          workspace_id: string
+        }
+        Update: {
+          activation_ref?: string
+          enabled_at?: string
+          expires_at?: string
+          workspace_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "status_extractor_read_grants_workspace_id_fkey"
+            columns: ["workspace_id"]
+            isOneToOne: true
+            referencedRelation: "workspaces"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       status_track_automation_decision_evidence: {
         Row: {
           decision_id: string
@@ -6121,6 +6246,14 @@ export type Database = {
         }
         Returns: Json
       }
+      assistant_reserve_model_call: {
+        Args: {
+          p_daily_limit: number
+          p_user_id: string
+          p_workspace_id: string
+        }
+        Returns: boolean
+      }
       begin_calendar_channel: {
         Args: {
           p_actor_user_id: string
@@ -6230,6 +6363,16 @@ export type Database = {
       }
       claim_outbox_batch: {
         Args: { p_limit?: number; p_lock_seconds?: number }
+        Returns: Json
+      }
+      claim_status_extraction_batch: {
+        Args: {
+          p_candidate_count: number
+          p_conversation_id: string
+          p_extractor_ref: string
+          p_latest_message_id: string
+          p_workspace_id: string
+        }
         Returns: Json
       }
       clear_contact_cpf_cnpj: {
@@ -6662,6 +6805,10 @@ export type Database = {
         }
         Returns: undefined
       }
+      finish_status_extraction_batch: {
+        Args: { p_batch_id: string; p_outcome: string; p_workspace_id: string }
+        Returns: Json
+      }
       flag_expiring_webhook_events: {
         Args: { p_days_before?: number; p_limit?: number }
         Returns: Json
@@ -6689,6 +6836,10 @@ export type Database = {
         Returns: Json
       }
       get_calendar_sync_health: {
+        Args: { p_workspace_id: string }
+        Returns: Json
+      }
+      get_calendar_sync_overview: {
         Args: { p_workspace_id: string }
         Returns: Json
       }
@@ -6794,6 +6945,14 @@ export type Database = {
       }
       get_stage_requirements_status: {
         Args: { p_opportunity_id: string; p_to_stage_id: string }
+        Returns: Json
+      }
+      get_status_automation_context: {
+        Args: {
+          p_conversation_id: string
+          p_limit?: number
+          p_workspace_id: string
+        }
         Returns: Json
       }
       get_status_track: {

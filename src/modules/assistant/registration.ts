@@ -44,6 +44,28 @@ export function validateRegistration(
   };
 }
 
+/**
+ * Nome, telefone e e-mail normalizados como na tela de novo contato, SEM exigir a área: servem para
+ * antecipar o aviso de possível duplicidade enquanto o cadastro ainda pergunta o que falta.
+ */
+export function contactKeys(
+  workspaceId: string,
+  draft: RegistrationDraft,
+): { name: string; phone: string | null; email: string | null } | null {
+  if (!draft.name || (!draft.phone && !draft.email)) return null;
+  const contact = createContactSchema.safeParse({
+    workspaceId,
+    type: "pf",
+    name: draft.name,
+    phones: draft.phone ? [draft.phone] : [],
+    emails: draft.email ? [draft.email] : [],
+  });
+  if (!contact.success) return null;
+  return { name: contact.data.name, phone: contact.data.phones[0] ?? null, email: contact.data.emails[0] ?? null };
+}
+
+export const EXACT_CONTACT_REASONS = ["mesmo telefone", "mesmo e-mail"] as const;
+
 const REASON: Record<string, string> = {
   phone: "mesmo telefone",
   email: "mesmo e-mail",

@@ -16,62 +16,62 @@ const interpret = (text: string, pending: Parameters<typeof simulatedInterpreter
   simulatedInterpreter.interpret(text, { pending, legalAreas });
 
 describe("interpretação simulada", () => {
-  it("se identifica como simulação", () => {
+  it("se identifica como simulação", async () => {
     expect(simulatedInterpreter.simulated).toBe(true);
     expect(simulatedInterpreter.id).toBe("simulado-v1");
   });
 
   it.each(["O que precisa da minha atenção hoje?", "quais são as pendências?", "o que tenho pra hoje", "tem algo atrasado?"])(
     "“%s” propõe o diagnóstico",
-    (text) => {
-      expect(interpret(text)).toEqual({ operation: "diagnose_attention", params: {} });
+    async (text) => {
+      expect(await interpret(text)).toEqual({ operation: "diagnose_attention", params: {} });
     },
   );
 
-  it("pedido completo: nome, assunto e área sugerida", () => {
-    expect(interpret("Cadastre Ana Ribeiro para um caso de regularização de imóvel")).toEqual({
+  it("pedido completo: nome, assunto e área sugerida", async () => {
+    expect(await interpret("Cadastre Ana Ribeiro para um caso de regularização de imóvel")).toEqual({
       operation: "propose_client_registration",
       fresh: true,
       params: { name: "Ana Ribeiro", summary: "Regularização de imóvel", legalArea: "Imobiliário" },
     });
   });
 
-  it("prefere a grafia de uma área que o escritório já usa", () => {
-    const proposal = interpret("cadastre João da Silva sobre divórcio consensual", null, ["família", "Trabalhista"]);
+  it("prefere a grafia de uma área que o escritório já usa", async () => {
+    const proposal = await interpret("cadastre João da Silva sobre divórcio consensual", null, ["família", "Trabalhista"]);
     expect(proposal).toMatchObject({ params: { name: "João da Silva", summary: "Divórcio consensual", legalArea: "família" } });
   });
 
-  it("pega telefone e e-mail do pedido", () => {
-    expect(interpret("Cadastre Bia Souza, telefone (11) 98888-7777, bia@exemplo.com, caso de rescisão")).toMatchObject({
+  it("pega telefone e e-mail do pedido", async () => {
+    expect(await interpret("Cadastre Bia Souza, telefone (11) 98888-7777, bia@exemplo.com, caso de rescisão")).toMatchObject({
       params: { name: "Bia Souza", phone: "(11) 98888-7777", email: "bia@exemplo.com", legalArea: "Trabalhista" },
     });
   });
 
-  it("“Cadastre um cliente” não inventa nome nem área", () => {
-    expect(interpret("Cadastre um cliente")).toEqual({ operation: "propose_client_registration", fresh: true, params: {} });
+  it("“Cadastre um cliente” não inventa nome nem área", async () => {
+    expect(await interpret("Cadastre um cliente")).toEqual({ operation: "propose_client_registration", fresh: true, params: {} });
   });
 
-  it("pedido sem assunto: só o nome", () => {
-    expect(interpret("Cadastre Ana Ribeiro")).toMatchObject({ params: { name: "Ana Ribeiro" } });
+  it("pedido sem assunto: só o nome", async () => {
+    expect(await interpret("Cadastre Ana Ribeiro")).toMatchObject({ params: { name: "Ana Ribeiro" } });
   });
 
-  it("com rascunho aberto, a resposta preenche só o que falta", () => {
-    expect(interpret("Ana Ribeiro, regularização de imóvel", {})).toEqual({
+  it("com rascunho aberto, a resposta preenche só o que falta", async () => {
+    expect(await interpret("Ana Ribeiro, regularização de imóvel", {})).toEqual({
       operation: "propose_client_registration",
       params: { name: "Ana Ribeiro", summary: "Regularização de imóvel", legalArea: "Imobiliário" },
     });
-    expect(interpret("Família", { name: "Ana Ribeiro" })).toEqual({ operation: "propose_client_registration", params: { legalArea: "Família" } });
-    expect(interpret("Agrário", { name: "Ana Ribeiro" })).toMatchObject({ params: { legalArea: "Agrário" } });
-    expect(interpret("Ana Ribeiro", { legalArea: "Família" })).toMatchObject({ params: { name: "Ana Ribeiro" } });
+    expect(await interpret("Família", { name: "Ana Ribeiro" })).toEqual({ operation: "propose_client_registration", params: { legalArea: "Família" } });
+    expect(await interpret("Agrário", { name: "Ana Ribeiro" })).toMatchObject({ params: { legalArea: "Agrário" } });
+    expect(await interpret("Ana Ribeiro", { legalArea: "Família" })).toMatchObject({ params: { name: "Ana Ribeiro" } });
   });
 
-  it("cancelar só vale com rascunho aberto", () => {
-    expect(interpret("cancelar", { name: "Ana" })).toEqual({ operation: "cancel_registration", params: {} });
-    expect(interpret("cancelar")).toEqual({ operation: null, reason: "unknown" });
+  it("cancelar só vale com rascunho aberto", async () => {
+    expect(await interpret("cancelar", { name: "Ana" })).toEqual({ operation: "cancel_registration", params: {} });
+    expect(await interpret("cancelar")).toEqual({ operation: null, reason: "unknown" });
   });
 
-  it("o que não reconhece não vira operação", () => {
-    expect(interpret("qual a previsão do tempo?")).toEqual({ operation: null, reason: "unknown" });
+  it("o que não reconhece não vira operação", async () => {
+    expect(await interpret("qual a previsão do tempo?")).toEqual({ operation: null, reason: "unknown" });
   });
 });
 

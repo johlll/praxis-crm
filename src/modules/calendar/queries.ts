@@ -23,6 +23,26 @@ export async function listCalendarConnections(workspaceId: string): Promise<Cale
   return (data as unknown as CalendarConnectionListItem[] | null) ?? [];
 }
 
+/** Situação da sincronização para o cartão de /integracoes: só datas e
+ * contagens (sem e-mail, título ou texto de erro). `lastSuccessAt` é a última
+ * leitura completa Google → CRM concluída; `failing` diz que a última
+ * execução depois dela falhou; `othersFailing` só vem para owner/admin. */
+export type CalendarSyncOverview = {
+  connectionId: string | null;
+  lastSuccessAt: string | null;
+  failing: boolean;
+  failedAt: string | null;
+  attentionLinks: number;
+  othersFailing: number | null;
+};
+
+export async function getCalendarSyncOverview(workspaceId: string): Promise<CalendarSyncOverview> {
+  const supabase = await createServerSupabaseClient();
+  const { data, error } = await supabase.rpc("get_calendar_sync_overview", { p_workspace_id: workspaceId });
+  if (error) throw new DataLoadError("a situação da sincronização da agenda", error);
+  return data as unknown as CalendarSyncOverview;
+}
+
 /** E-mail da conta Google da PRÓPRIA conexão (lido no banco pela sessão,
  * nunca do formulário); `null` se a conexão não é do usuário. */
 export async function ownConnectionAccountEmail(params: { workspaceId: string; connectionId: string }): Promise<string | null> {

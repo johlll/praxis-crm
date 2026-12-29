@@ -1,5 +1,11 @@
 import { roleHasPermission, type Role } from "@/lib/roles";
-import { listCalendarConnections, type CalendarConnectionListItem } from "@/modules/calendar/queries";
+import { ago } from "@/modules/calendar/health";
+import {
+  getCalendarSyncOverview,
+  listCalendarConnections,
+  type CalendarConnectionListItem,
+  type CalendarSyncOverview,
+} from "@/modules/calendar/queries";
 import { listWhatsAppChannels } from "@/modules/conversations/queries";
 import { getCalendarProvider } from "@/server/calendar/provider";
 import { CARD_BASE, CARD_ORDER, type IntegrationCard, type IntegrationId } from "./cards";
@@ -18,7 +24,7 @@ type CardState = Pick<IntegrationCard, "state" | "action" | "details">;
 const SETTINGS = "/configuracoes/integracoes" as const;
 
 /** Só um código no log: a mensagem original pode ter dado interno. */
-function logFailure(card: IntegrationId, error: unknown) {
+function logFailure(card: IntegrationId | "google-agenda-sincronizacao", error: unknown) {
   console.error(`integrations_hub_read_failed card=${card} type=${error instanceof Error ? error.name : "unknown"}`);
 }
 
@@ -32,9 +38,32 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 function personalState(mine: CalendarConnectionListItem | undefined): { tone: CardState["state"]["tone"]; label: string } {
   if (!mine) return { tone: "neutral", label: "Sua conta: não conectada" };
-  if (mine.status === "needs_reauth") return { tone: "attention", label: "Sua conta: precisa autorizar de novo" };
-  if (!mine.calendarId) return { tone: "attention", label: "Sua conta: falta escolher a agenda" };
+  if (mine.status === "needs_reauth") return { tone: "attention", label: "Conexão exige ação: autorize de novo" };
+  if (!mine.calendarId) return { tone: "attention", label: "Configuração pendente: escolha a agenda" };
   return { tone: "ok", label: "Sua conta: conectada" };
+}
+
+/**
+ * Sincronização da PRÓPRIA conexão pronta (ativa e com agenda). "Última sincronização" só aparece com registro
+ * confiável: a data da última leitura completa Google → CRM concluída, gravada pelo próprio Praxis.
+ */
+function syncState(overview: CalendarSyncOverview, now: Date): Pick<CardState["state"], "tone" | "label"> & { lines: string[] } {
+  const last = overview.lastSuccessAt
+    ? `Última sincronização concluída ${ago(now, overview.lastSuccessAt)}.`
+    : "Ainda não há sincronização concluída registrada.";
+  const attention =
+    overview.attentionLinks > 0
+      ? [`${plural(overview.attentionLinks, "compromisso precisa", "compromissos precisam")} de atenção na Agenda.`]
+      : [];
+  if (overview.failing) {
+    return {
+      tone: "failure",
+      label: "Falha na sincronização",
+      lines: [`A última tentativa falhou ${ago(now, overview.failedAt ?? now.toISOString())}.`, last, ...attention],
+    };
+  }
+  if (attention.length > 0) return { tone: "failure", label: "Falha na sincronização", lines: [...attention, last] };
+  return { tone: "ok", label: "Sua conta: conectada", lines: [last] };
 }
 
 /** Situação das conexões das OUTRAS pessoas, só em contagens (sem e-mail nem nome). */
@@ -51,7 +80,7 @@ function teamLine(others: readonly CalendarConnectionListItem[]): string {
   return `Equipe (outras pessoas): ${parts.join(", ")}.`;
 }
 
-async function googleCalendar(workspaceId: string, role: Role): Promise<CardState> {
+async function googleCalendar(workspaceId: string, role: Role, now: Date): Promise<CardState> {
   const canConnect = roleHasPermission(role, "calendar.connect_own");
   const canSeeTeam = roleHasPermission(role, "calendar.manage");
   const settings = canConnect ? { href: SETTINGS, label: "Abrir configuração" } : null;
@@ -71,8 +100,8 @@ async function googleCalendar(workspaceId: string, role: Role): Promise<CardStat
       return {
         state: {
           tone: "unavailable",
-          label: "Não configurado neste ambiente",
-          lines: ["A integração com o Google Agenda não está configurada aqui."],
+          label: "Configuração pendente",
+          lines: ["A integração com o Google Agenda ainda não foi configurada neste ambiente."],
         },
         action: settings,
         details,
@@ -88,11 +117,37 @@ async function googleCalendar(workspaceId: string, role: Role): Promise<CardStat
     }
     const connections = await listCalendarConnections(workspaceId);
     const mine = connections.find((c) => c.isMine);
-    const personal = personalState(mine);
+    const ready = mine?.status === "active" && mine.calendarId !== null;
+    // A situação da sincronização é complementar: se não der para lê-la, o cartão mostra a conexão e avisa.
+    let overview: CalendarSyncOverview | null = null;
+    let overviewFailed = false;
+    try {
+      overview = await getCalendarSyncOverview(workspaceId);
+    } catch (error) {
+      logFailure("google-agenda-sincronizacao", error);
+      overviewFailed = true;
+    }
+    const personal =
+      ready && overview && overview.connectionId === mine.id
+        ? syncState(overview, now)
+        : { ...personalState(mine), lines: [] as string[] };
+    const syncUnknown = ready && overviewFailed ? ["Não foi possível consultar a situação da sincronização agora."] : [];
+    const othersFailing =
+      canSeeTeam && overview?.othersFailing
+        ? [`Equipe: ${plural(overview.othersFailing, "conexão com falha", "conexões com falha")} na sincronização.`]
+        : [];
     return {
       state: {
-        ...personal,
-        lines: [...simulated, ...(canSeeTeam ? [teamLine(connections.filter((c) => !c.isMine))] : [])],
+        // Sem a situação da sincronização, "conectada" não vira verde: é só o último registro da conexão.
+        tone: syncUnknown.length > 0 ? "neutral" : personal.tone,
+        label: personal.label,
+        lines: [
+          ...simulated,
+          ...personal.lines,
+          ...syncUnknown,
+          ...(canSeeTeam ? [teamLine(connections.filter((c) => !c.isMine))] : []),
+          ...othersFailing,
+        ],
       },
       action: { href: SETTINGS, label: mine ? "Gerenciar" : "Configurar" },
       details,
@@ -186,8 +241,16 @@ function automations(role: Role): CardState {
   };
 }
 
-export async function loadIntegrationCards({ workspaceId, role }: { workspaceId: string; role: Role }): Promise<IntegrationCard[]> {
-  const [calendar, chat] = await Promise.all([googleCalendar(workspaceId, role), whatsapp(workspaceId, role)]);
+export async function loadIntegrationCards({
+  workspaceId,
+  role,
+  now = new Date(),
+}: {
+  workspaceId: string;
+  role: Role;
+  now?: Date;
+}): Promise<IntegrationCard[]> {
+  const [calendar, chat] = await Promise.all([googleCalendar(workspaceId, role, now), whatsapp(workspaceId, role)]);
   const states: Record<IntegrationId, CardState> = {
     whatsapp: chat,
     "google-agenda": calendar,
