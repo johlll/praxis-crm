@@ -10,8 +10,8 @@ export type IntegrationId = "whatsapp" | "google-agenda" | "meta-ads" | "google-
 export const CATEGORIES = ["Comunicação", "Agenda", "Marketing", "Documentos", "Automação"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
-/** ok: comprovado em uso · attention: pede ação · neutral: informação · unavailable: não existe · error: não deu para consultar. */
-export type StateTone = "ok" | "attention" | "neutral" | "unavailable" | "error";
+/** ok: comprovado em uso · attention: pede ação · failure: a sincronização falhou · neutral: informação · unavailable: não existe · error: não deu para consultar. */
+export type StateTone = "ok" | "attention" | "failure" | "neutral" | "unavailable" | "error";
 
 export type IntegrationState = { tone: StateTone; label: string; lines: string[] };
 

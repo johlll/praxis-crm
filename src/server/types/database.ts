@@ -6637,6 +6637,10 @@ export type Database = {
         Args: { p_workspace_id: string }
         Returns: Json
       }
+      get_calendar_sync_overview: {
+        Args: { p_workspace_id: string }
+        Returns: Json
+      }
       get_case_document_for_download: {
         Args: { p_document_id: string }
         Returns: Json
