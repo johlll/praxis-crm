@@ -105,9 +105,14 @@ begin
   from public.upgrade_b3e_linhas l
   join public.whatsapp_webhook_inbox i on i.id = l.id
   where md5((to_jsonb(i) - array['reconcile_token', 'reconcile_reserved_at', 'reconcile_reserved_until', 'reconcile_attempts',
-    'last_republished_at', 'last_republish_error_code', 'reconcile_next_at'])::text) <> l.linha;
+    'last_republished_at', 'last_republish_error_code', 'reconcile_next_at', 'ingest_mode'])::text) <> l.linha;
   if v is not null then
     raise exception 'a migration mudou linhas antigas da inbox: %', v;
+  end if;
+
+  -- ingest_mode (modo de observação, migration posterior) fica fora do hash acima: as entradas antigas nascem 'full'.
+  if exists (select 1 from public.whatsapp_webhook_inbox i join public.upgrade_b3e_linhas l on l.id = i.id where i.ingest_mode <> 'full') then
+    raise exception 'entradas antigas não ficaram em ingest_mode full';
   end if;
 
   -- As colunas técnicas nascem vazias.
@@ -147,7 +152,7 @@ begin
   from public.upgrade_b3e_linhas l
   join public.whatsapp_webhook_inbox i on i.id = l.id
   where md5((to_jsonb(i) - array['reconcile_token', 'reconcile_reserved_at', 'reconcile_reserved_until', 'reconcile_attempts',
-    'last_republished_at', 'last_republish_error_code', 'reconcile_next_at'])::text) <> l.linha;
+    'last_republished_at', 'last_republish_error_code', 'reconcile_next_at', 'ingest_mode'])::text) <> l.linha;
   if v is not null then
     raise exception 'a reserva mudou state, claim ou cifra: %', v;
   end if;

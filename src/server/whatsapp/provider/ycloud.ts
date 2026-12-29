@@ -11,6 +11,7 @@ import {
   type FetchMediaRequest,
   type FetchMediaResult,
   type InspectEnvelopeResult,
+  type InspectRoutingResult,
   type LookupMessageRequest,
   type LookupMessageResult,
   type NormalizedMessageStatus,
@@ -469,6 +470,70 @@ function inspectYCloudEnvelope(json: unknown): InspectEnvelopeResult {
   return { ok: true, envelope: Object.freeze({ providerEventId: id, providerEventType: type, envelopeVersion: version, eventCount: 1 }) };
 }
 
+/**
+ * Roteamento mínimo (modo de observação): só a conta (`wabaId`) e o número do
+ * escritório, no lugar fixo de cada tipo, como a normalização os lê. Só os
+ * tipos listados aqui podem ser guardados (lista fechada); todo tipo
+ * que carrega mensagem (inclusive grupo, histórico, sistema e status de outro
+ * produto) EXIGE conta e número válidos, em qualquer modo: sem eles, o destino
+ * não está comprovado e nada é guardado. É de conversa só a mensagem recebida
+ * de texto/mídia fora de grupo, o eco, a mensagem criada no aparelho e o status
+ * do WhatsApp — mensagem de sistema (troca de número) fica fora. Nenhum outro
+ * campo é validado aqui: conteúdo malformado de um evento do PRÓPRIO canal
+ * continua sendo guardado e tratado depois, como na B3.2b.
+ */
+function inspectYCloudRouting(json: unknown): InspectRoutingResult {
+  if (!isObj(json)) return { ok: false, reason: "routing_required" };
+  const type = json.type;
+  const required = (wabaId: unknown, phone: unknown, conversation: boolean): InspectRoutingResult => {
+    const key = routingOrNull(wabaId, phone);
+    return key === null ? { ok: false, reason: "routing_required" } : { ok: true, routing: { routingKey: key, accountRef: null, conversation } };
+  };
+  switch (type) {
+    case "whatsapp.inbound_message.received": {
+      const m = isObj(json.whatsappInboundMessage) ? json.whatsappInboundMessage : {};
+      // Grupo (a normalização o ignora) e sistema (troca de número, que vira
+      // mudança de identidade) ficam fora da conversa.
+      if (m.groupId !== undefined && m.groupId !== null) return required(m.wabaId, m.to, false);
+      if (m.type === "system") return required(m.wabaId, m.to, false);
+      return required(m.wabaId, m.to, true);
+    }
+    case "whatsapp.smb.message.echoes":
+    case "whatsapp.smb.message.created": {
+      const m = isObj(json.whatsappMessage) ? json.whatsappMessage : {};
+      return required(m.wabaId, m.from, true);
+    }
+    case "whatsapp.message.updated": {
+      const m = isObj(json.whatsappMessage) ? json.whatsappMessage : {};
+      if (m.bizType !== undefined && m.bizType !== null && m.bizType !== "" && m.bizType !== "whatsapp") return required(m.wabaId, m.from, false);
+      return required(m.wabaId, m.from, true);
+    }
+    case "whatsapp.smb.history": {
+      const inbound = json.whatsappInboundMessage;
+      const outbound = json.whatsappMessage;
+      if (isObj(inbound)) return required(inbound.wabaId, inbound.to, false);
+      if (isObj(outbound)) return required(outbound.wabaId, outbound.from, false);
+      // Só progresso, sem mensagem: nenhum destino a comprovar.
+      return { ok: false, reason: "routing_required" };
+    }
+  }
+  if (typeof type === "string" && BUSINESS_ACCOUNT_CODE[type] !== undefined) {
+    const account = isObj(json.whatsappBusinessAccount) ? json.whatsappBusinessAccount : {};
+    if (typeof account.id !== "string" || !WABA_ID.test(account.id)) return { ok: false, reason: "routing_required" };
+    return { ok: true, routing: { routingKey: null, accountRef: account.id, conversation: false } };
+  }
+  if (typeof type === "string" && PHONE_NUMBER_CODE[type] !== undefined) {
+    const phone = isObj(json.whatsappPhoneNumber) ? json.whatsappPhoneNumber : {};
+    const key = routingOrNull(phone.wabaId, phone.phoneNumber);
+    if (key === null) return { ok: false, reason: "routing_required" };
+    return { ok: true, routing: { routingKey: key, accountRef: phone.wabaId as string, conversation: false } };
+  }
+  // Lista FECHADA: qualquer outro tipo (grupo no formato próprio, eco de
+  // agente, modelos, chamadas, contatos, desconhecidos) pode trazer conteúdo
+  // sem destino comprovável e não é guardado, em nenhum modo.
+  return { ok: false, reason: "type_not_allowed" };
+}
+
 // ---------------------------------------------------------------------
 // O adaptador
 // ---------------------------------------------------------------------
@@ -543,6 +608,19 @@ export class YCloudWhatsAppProvider implements WhatsAppProvider {
       return { ok: false, reason: "invalid_json" };
     }
     return inspectYCloudEnvelope(json);
+  }
+
+  inspectRouting(body: VerifiedWebhookBody): InspectRoutingResult {
+    if (!VerifiedWebhookBody.is(body)) return { ok: false, reason: "unverified_body" };
+    const text = body.decodeUtf8Strict();
+    if (text === null) return { ok: false, reason: "invalid_json" };
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    }
+    return inspectYCloudRouting(json);
   }
 
   normalizeEvents(body: VerifiedWebhookBody): NormalizeEventsResult {

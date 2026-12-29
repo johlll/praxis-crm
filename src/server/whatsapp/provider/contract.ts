@@ -173,6 +173,37 @@ export type InspectEnvelopeResult =
       reason: "unverified_body" | "invalid_json" | "invalid_envelope" | "unsupported_envelope_version" | "batch_not_supported";
     };
 
+/**
+ * Roteamento MÍNIMO de uma entrega verificada (modo de observação,
+ * docs/decisoes/whatsapp-modo-observacao.md): de quem é o evento, lido ANTES
+ * de gravar, para que o evento de outro número nem seja guardado. Lê só a
+ * conta e o número do escritório no lugar fixo de cada tipo; não valida nem
+ * interpreta mensagem, contato, status ou conteúdo (isso continua na
+ * normalização completa, depois da gravação).
+ */
+export type WebhookRouting = Readonly<{
+  /** Routing key do evento (no YCloud, `wabaId:telefoneDoEscritório`); null
+   * quando o tipo não traz número (evento da conta, tipo desconhecido). */
+  routingKey: string | null;
+  /** Conta do provedor (WABA) quando o evento é da conta e não do número. */
+  accountRef: string | null;
+  /** Evento de conversa: mensagem recebida fora de grupo, eco ou status de
+   * mensagem. Só estes entram no modo de observação. */
+  conversation: boolean;
+}>;
+
+export type InspectRoutingResult =
+  | { ok: true; routing: WebhookRouting }
+  | {
+      ok: false;
+      /** `routing_required`: o tipo exige conta e número e eles não vieram
+       * (ou vieram malformados). O destino não está comprovado: nada é
+       * gravado, só o contador `routing_unverified`, e o provedor recebe 200.
+       * `type_not_allowed`: tipo fora da lista fechada do adaptador; idem,
+       * contador `type_not_allowed`. */
+      reason: "unverified_body" | "invalid_json" | "routing_required" | "type_not_allowed";
+    };
+
 // ---------------------------------------------------------------------
 // Eventos normalizados
 // ---------------------------------------------------------------------
@@ -432,6 +463,10 @@ export interface WhatsAppProvider {
   /** Lê SÓ o envelope mínimo de um corpo devolvido por `verifyWebhook`, sem
    * interpretar o conteúdo do evento. Obrigatória em todo adaptador. */
   inspectEnvelope(body: VerifiedWebhookBody): InspectEnvelopeResult;
+  /** Lê SÓ a conta e o número do escritório de um corpo devolvido por
+   * `verifyWebhook`, para descartar antes de gravar o evento de outro número.
+   * Obrigatória em todo adaptador. */
+  inspectRouting(body: VerifiedWebhookBody): InspectRoutingResult;
   /** Decodifica e normaliza SÓ um corpo devolvido por `verifyWebhook`. */
   normalizeEvents(body: VerifiedWebhookBody): NormalizeEventsResult;
   sendText(request: SendTextRequest): Promise<SendResult>;

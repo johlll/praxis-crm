@@ -75,6 +75,7 @@ function channelRow(provider: "simulated" | "ycloud", status: Status) {
     is_simulator: provider === "simulated",
     status,
     send_enabled: status === "active",
+    ingest_mode: "full",
     status_changed_at: null,
     created_at: "2026-10-20T12:00:00Z",
     updated_at: "2026-10-20T12:00:00Z",
@@ -327,12 +328,17 @@ describe("3. a inbox grava antes da normalização completa", () => {
     expect(storeCalls()[0]![1]).toMatchObject({ p_provider_event_type: "whatsapp.inbound_message.received" });
   });
 
-  it("tipo bruto desconhecido do CRM, envelope válido: guardado com o tipo como veio", async () => {
+  // Regra trocada pelo modo de observação (docs/decisoes/whatsapp-modo-observacao.md): antes, um tipo
+  // desconhecido com envelope válido era guardado com o tipo como veio. Agora só os tipos da lista
+  // fechada do adaptador, com destino comprovado, são guardados; o resto vira só um contador.
+  it("tipo bruto desconhecido do CRM, envelope válido: NÃO guardado, só o contador (lista fechada)", async () => {
     const { storeWhatsAppWebhookDelivery } = await loadInbox();
     const channel = await managedContext("ycloud");
-    handlers.whatsapp_inbox_store = () => ({ data: { outcome: "inserted", inbox_id: INBOX_ID }, error: null });
-    await storeWhatsAppWebhookDelivery({ channel, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(bytes(body(unknownType))) });
-    expect(storeCalls()[0]![1]).toMatchObject({ p_provider_event_type: unknownType.type });
+    handlers.whatsapp_inbox_record_discard = () => ({ data: { outcome: "discarded", reason: "type_not_allowed" }, error: null });
+    const result = await storeWhatsAppWebhookDelivery({ channel, adapter: new YCloudWhatsAppProvider(), verified: verifyYCloud(bytes(body(unknownType))) });
+    expect(result).toEqual({ outcome: "discarded", inboxId: null });
+    expect(storeCalls()).toHaveLength(0);
+    expect(rpcMock.mock.calls.filter(([name]) => name === "whatsapp_inbox_record_discard")[0]![1]).toMatchObject({ p_reason: "type_not_allowed" });
   });
 
   it.each([

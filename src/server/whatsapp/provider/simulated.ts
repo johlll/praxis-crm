@@ -10,6 +10,7 @@ import {
   type FetchMediaRequest,
   type FetchMediaResult,
   type InspectEnvelopeResult,
+  type InspectRoutingResult,
   type LookupMessageRequest,
   type LookupMessageResult,
   type NormalizedWhatsAppEvent,
@@ -123,6 +124,19 @@ function inspectSimulatedEnvelope(json: unknown): InspectEnvelopeResult {
   return { ok: true, envelope: Object.freeze({ providerEventId: id, providerEventType: type, envelopeVersion: "1", eventCount: 1 }) };
 }
 
+/** Roteamento mínimo do simulador: a `routingKey` do ÚNICO evento; só
+ * `message.inbound` e `message.status` são de conversa. */
+function inspectSimulatedRouting(json: unknown): InspectRoutingResult {
+  if (typeof json !== "object" || json === null || Array.isArray(json)) return { ok: false, reason: "routing_required" };
+  const events = (json as Record<string, unknown>).events;
+  if (!Array.isArray(events) || events.length !== 1) return { ok: false, reason: "routing_required" };
+  const event: unknown = events[0];
+  if (typeof event !== "object" || event === null || Array.isArray(event)) return { ok: false, reason: "routing_required" };
+  const { type, routingKey } = event as Record<string, unknown>;
+  if (typeof routingKey !== "string" || routingKey.length === 0 || routingKey.length > 128) return { ok: false, reason: "routing_required" };
+  return { ok: true, routing: { routingKey, accountRef: null, conversation: type === "message.inbound" || type === "message.status" } };
+}
+
 export class SimulatedWhatsAppProvider implements WhatsAppProvider {
   readonly kind = "simulated" as const;
 
@@ -171,6 +185,19 @@ export class SimulatedWhatsAppProvider implements WhatsAppProvider {
       return { ok: false, reason: "invalid_json" };
     }
     return inspectSimulatedEnvelope(json);
+  }
+
+  inspectRouting(body: VerifiedWebhookBody): InspectRoutingResult {
+    if (!VerifiedWebhookBody.is(body)) return { ok: false, reason: "unverified_body" };
+    const text = body.decodeUtf8Strict();
+    if (text === null) return { ok: false, reason: "invalid_json" };
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: "invalid_json" };
+    }
+    return inspectSimulatedRouting(json);
   }
 
   normalizeEvents(body: VerifiedWebhookBody): NormalizeEventsResult {

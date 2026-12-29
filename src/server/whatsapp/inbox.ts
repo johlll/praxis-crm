@@ -160,12 +160,28 @@ function sha256Hex(bytes: Uint8Array): string {
 // Gravação
 // ---------------------------------------------------------------------
 
-export type WhatsAppInboxOutcome = "inserted" | "duplicate" | "conflict";
+export type WhatsAppInboxOutcome = "inserted" | "duplicate" | "conflict" | "discarded";
 
-const storeResultSchema = z.object({
-  outcome: z.enum(["inserted", "duplicate", "conflict"]),
-  inbox_id: uuidSchema,
-});
+const storeResultSchema = z.union([
+  z.object({ outcome: z.enum(["inserted", "duplicate", "conflict"]), inbox_id: uuidSchema }),
+  z.object({ outcome: z.literal("discarded"), reason: z.literal("out_of_scope") }),
+]);
+
+/** Conta (WABA) de uma routing key `conta:telefone`; null sem conta. */
+function accountOf(routingKey: string): string | null {
+  const i = routingKey.indexOf(":");
+  return i <= 0 ? null : routingKey.slice(0, i);
+}
+
+/** Descarte sem conteúdo: só um contador agregado por canal, dia e motivo. */
+async function recordInboxDiscard(
+  channel: ResolvedWhatsAppChannelContext,
+  reason: "other_number" | "routing_unverified" | "type_not_allowed",
+): Promise<void> {
+  const admin = createWhatsAppAdminSupabaseClient();
+  const { error } = await admin.rpc("whatsapp_inbox_record_discard", { ...channelArgs(channel), p_reason: reason });
+  if (error) throw toInboxError(error);
+}
 
 /**
  * Grava uma entrega autêntica. O id do evento e o tipo BRUTO saem da
@@ -177,12 +193,23 @@ const storeResultSchema = z.object({
  *  - `conflict`: mesmo canal e id, bytes diferentes — o primeiro payload
  *    fica intacto e o novo não é guardado nem processado.
  * Nos dois últimos, o prazo da primeira entrega também fica intacto.
+ *
+ * Antes de cifrar (modo de observação, docs/decisoes/whatsapp-modo-observacao.md):
+ *  - o roteamento mínimo do evento (`inspectRouting`) é conferido com o do
+ *    canal. Evento de OUTRO número (ou, para evento da conta, de outra WABA)
+ *    não é guardado de jeito nenhum: só soma um contador e volta
+ *    `discarded`. Tipo que carrega mensagem sem conta e número válidos
+ *    também (contador `routing_unverified`), e tipo fora da lista fechada do
+ *    adaptador (contador `type_not_allowed`);
+ *  - o banco recebe se o evento é de conversa e, conforme o modo do canal,
+ *    pode descartá-lo também (`discarded`, fora do escopo da observação).
+ * `discarded` não tem entrada na inbox (`inboxId` null).
  */
 export async function storeWhatsAppWebhookDelivery(params: {
   channel: ResolvedWhatsAppChannelContext;
   adapter: WhatsAppProvider;
   verified: VerifiedWebhookBody;
-}): Promise<{ outcome: WhatsAppInboxOutcome; inboxId: string }> {
+}): Promise<{ outcome: Exclude<WhatsAppInboxOutcome, "discarded">; inboxId: string } | { outcome: "discarded"; inboxId: null }> {
   const channel = requireTrustedChannel(params.channel);
   if (!VerifiedWebhookBody.is(params.verified)) throw new WhatsAppInboxError("unverified_body");
   if (!params.adapter || params.adapter.kind !== channel.provider) throw new WhatsAppInboxError("provider_mismatch");
@@ -197,6 +224,26 @@ export async function storeWhatsAppWebhookDelivery(params: {
   }
   const envelope = inspected.envelope;
   if (envelope.eventCount !== 1) throw new WhatsAppInboxError("inbox_batch_not_supported");
+
+  const routed = params.adapter.inspectRouting(params.verified);
+  if (!routed.ok) {
+    if (routed.reason === "unverified_body") throw new WhatsAppInboxError("unverified_body");
+    if (routed.reason === "invalid_json") throw new WhatsAppInboxError("invalid_payload");
+    // Autêntico, mas o tipo não está na lista fechada ou o destino (conta e
+    // número) não está comprovado: nada é guardado; só o contador. 200 para o
+    // provedor não reenviar.
+    await recordInboxDiscard(channel, routed.reason === "type_not_allowed" ? "type_not_allowed" : "routing_unverified");
+    return { outcome: "discarded", inboxId: null };
+  }
+  const { routing } = routed;
+  const otherNumber =
+    routing.routingKey !== null
+      ? routing.routingKey !== channel.routingKey
+      : routing.accountRef !== null && routing.accountRef !== accountOf(channel.routingKey);
+  if (otherNumber) {
+    await recordInboxDiscard(channel, "other_number");
+    return { outcome: "discarded", inboxId: null };
+  }
 
   const bytes = params.verified.copyBytes();
   let encrypted: EncryptedInboxBody;
@@ -217,10 +264,12 @@ export async function storeWhatsAppWebhookDelivery(params: {
     p_ciphertext: encrypted.ciphertext,
     p_auth_tag: encrypted.authTag,
     p_retention_seconds: retentionSeconds,
+    p_conversation_event: routing.conversation,
   });
   if (error) throw toInboxError(error);
   const parsed = storeResultSchema.safeParse(data);
   if (!parsed.success) throw new WhatsAppInboxError("unknown");
+  if (parsed.data.outcome === "discarded") return { outcome: "discarded", inboxId: null };
   return { outcome: parsed.data.outcome, inboxId: parsed.data.inbox_id };
 }
 

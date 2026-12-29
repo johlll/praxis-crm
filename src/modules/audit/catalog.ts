@@ -142,6 +142,7 @@ export const AUDIT_ACTION_GROUPS: readonly AuditActionGroup[] = [
     ["whatsapp.channel.disconnected", "Canal de WhatsApp desconectado"],
     ["whatsapp.channel.send_enabled", "Envio do canal ligado"],
     ["whatsapp.channel.send_disabled", "Envio do canal desligado"],
+    ["whatsapp.channel.ingest_mode_changed", "Modo de leitura do canal alterado"],
     ["whatsapp.channel.credential_stored", "Credencial do canal guardada"],
     ["whatsapp.template.upserted", "Template de WhatsApp registrado"],
     ["whatsapp.message.queued", "Mensagem de WhatsApp na fila"],

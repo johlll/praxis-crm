@@ -36,7 +36,7 @@ import type {
  */
 
 /** Resultados do efeito que encerram a entrada com sucesso no banco. */
-export const WHATSAPP_EFFECT_PROCESSED_CODES = ["applied", "recorded", "stale_event", "review_required", "duplicate"] as const;
+export const WHATSAPP_EFFECT_PROCESSED_CODES = ["applied", "recorded", "stale_event", "review_required", "duplicate", "observation_skipped"] as const;
 /** Falhas TERMINAIS do conteúdo ou do estado: o claim vai para `fail`. */
 export const WHATSAPP_EFFECT_TERMINAL_CODES = [
   "identity_conflict",
@@ -125,7 +125,8 @@ const STATUS_OUTCOMES = outcomes({
   release: [...CHANNEL_RELEASES, "message_not_found"],
 });
 const IDENTITY_OUTCOMES = outcomes({
-  processed: ["applied", "review_required", "duplicate"],
+  // observation_skipped: canal (ou entrada) em observação; o banco concluiu a entrada sem efeito.
+  processed: ["applied", "review_required", "duplicate", "observation_skipped"],
   fail: ["identity_conflict", "effect_conflict"],
   release: [...CHANNEL_RELEASES, "identity_not_found"],
 });

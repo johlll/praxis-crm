@@ -176,6 +176,7 @@ export function fakeAdapter(opts: {
         ok: true,
         envelope: { providerEventId: EVENT_ID, providerEventType: opts.envelopeType ?? "message.inbound", envelopeVersion: "1", eventCount: 1 },
       },
+    inspectRouting: () => ({ ok: true, routing: { routingKey: null, accountRef: null, conversation: true } }),
     normalizeEvents: () => {
       opts.onNormalize?.();
       return opts.normalized ?? { ok: true, events: opts.events ?? [ev(EVENTS.inbound)] };

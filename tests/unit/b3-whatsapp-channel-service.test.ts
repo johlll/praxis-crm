@@ -36,6 +36,7 @@ function safeRow(overrides: Record<string, unknown> = {}) {
     is_simulator: true,
     status: "active",
     send_enabled: false,
+    ingest_mode: "full",
     status_changed_at: "2026-10-19T12:00:00Z",
     created_at: "2026-10-19T12:00:00Z",
     updated_at: "2026-10-19T12:00:00Z",

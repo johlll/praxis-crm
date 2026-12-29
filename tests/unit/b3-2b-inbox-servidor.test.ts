@@ -144,6 +144,7 @@ describe("1. gravação", () => {
         "p_body_sha256",
         "p_channel_id",
         "p_ciphertext",
+        "p_conversation_event",
         "p_provider_event_type",
         "p_key_version",
         "p_nonce",
@@ -164,6 +165,7 @@ describe("1. gravação", () => {
       p_body_sha256: sha256(raw),
       p_key_version: "1",
       p_retention_seconds: 3600,
+      p_conversation_event: true,
     });
     const plain = decryptWhatsAppInboxBody(
       { keyVersion: args.p_key_version!, nonce: args.p_nonce!, ciphertext: args.p_ciphertext!, authTag: args.p_auth_tag! },

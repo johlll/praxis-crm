@@ -27,6 +27,10 @@ import type { WhatsAppProvider, WhatsAppProviderKind } from "@/server/whatsapp/p
 
 export type WhatsAppChannelStatus = "active" | "paused" | "disconnected" | "disabled";
 
+/** `observation`: o canal só lê conversas — nada comercial é criado ou
+ * vinculado e o envio fica desligado. */
+export type WhatsAppIngestMode = "full" | "observation";
+
 export type SafeWhatsAppChannel = {
   id: string;
   label: string;
@@ -37,6 +41,7 @@ export type SafeWhatsAppChannel = {
   isSimulator: boolean;
   status: WhatsAppChannelStatus;
   sendEnabled: boolean;
+  ingestMode: WhatsAppIngestMode;
   statusChangedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -66,6 +71,8 @@ export const WHATSAPP_CHANNEL_ERROR_CODES = [
   "whatsapp_provider_unavailable",
   "provider_send_not_available",
   "invalid_template",
+  "invalid_ingest_mode",
+  "observation_mode",
 ] as const;
 
 export type WhatsAppChannelErrorCode = (typeof WHATSAPP_CHANNEL_ERROR_CODES)[number] | "unknown";
@@ -94,6 +101,7 @@ const safeRowSchema = z.object({
   is_simulator: z.boolean(),
   status: z.enum(["active", "paused", "disconnected", "disabled"]),
   send_enabled: z.boolean(),
+  ingest_mode: z.enum(["full", "observation"]),
   status_changed_at: z.string().nullable(),
   created_at: z.string(),
   updated_at: z.string(),
@@ -117,6 +125,7 @@ export function mapSafeChannel(row: unknown): SafeWhatsAppChannel {
     isSimulator: r.is_simulator,
     status: r.status,
     sendEnabled: r.send_enabled,
+    ingestMode: r.ingest_mode,
     statusChangedAt: r.status_changed_at,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -269,6 +278,22 @@ export const adminReactivateWhatsAppChannel = (params: ChannelRef) => changeStat
 export const adminDisableWhatsAppChannelSend = (params: ChannelRef) => changeState("whatsapp_disable_channel_send", params);
 /** B3.3 (§28.20): liga o envio de canal ATIVO, simulado ou YCloud de Preview com `api_key`; o banco recusa o resto (YCloud em Production, Meta, outros papéis, sem chave). */
 export const adminEnableWhatsAppChannelSend = (params: ChannelRef) => changeState("whatsapp_enable_channel_send", params);
+
+/** Modo de observação (owner/admin, auditado): ir para `observation` desliga
+ * o envio na mesma transação; voltar para `full` NÃO religa o envio. */
+export async function adminSetWhatsAppChannelIngestMode(
+  params: ChannelRef & { mode: WhatsAppIngestMode },
+): Promise<SafeWhatsAppChannel> {
+  const admin = createWhatsAppAdminSupabaseClient();
+  const { data, error } = await admin.rpc("whatsapp_set_channel_ingest_mode", {
+    p_channel_id: params.channelId,
+    p_workspace_id: params.workspaceId,
+    p_actor_user_id: params.actorUserId,
+    p_mode: params.mode,
+  });
+  if (error) throw toChannelStoreError(error);
+  return mapSafeChannel(data);
+}
 
 const templateRowSchema = z.object({
   id: uuidSchema,
